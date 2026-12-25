@@ -1,3 +1,137 @@
 # sogen-dbg
 
-Linux-native debugger frontend for Sogen.
+A Linux-native Windows user-mode debugger powered by
+[Sogen](https://github.com/momo5502/sogen). A Qt 6 CPU workspace inspired by
+the practical layout and shortcuts used by x64dbg, with its own implementation.
+
+**Status:** v0.1.0 development MVP. The GDB RSP transport and Qt workflow
+are tested against a simulated x86-64 target. Live Sogen compatibility
+has not yet been validated. Do not use this as a production malware sandbox.
+
+## Install
+
+Requires Python 3.10+, a graphical Linux session, and a separately installed
+Sogen `analyzer` executable for launching targets. The frontend uses Sogen's
+native GDB remote server; the Python Sogen package by itself is not sufficient.
+
+```sh
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[test]'
+sogen-dbg
+```
+
+### NixOS development
+
+```sh
+nix develop
+PYTHONPATH=src python -m sogen_dbg
+```
+
+The initial flake supplies frontend dependencies only. Install Sogen separately
+(e.g. through Malnix once integrated). The flake has not been exercised on NixOS yet.
+
+## Launch a sample
+
+1. Prepare a **disposable** Sogen emulation root in an isolated Linux VM
+   using [upstream setup instructions](https://github.com/momo5502/sogen/wiki/Run-The-Emulator).
+2. Place a benign x86-64 Windows executable at, for example,
+   `root/filesys/c/hello.exe`. The first release does not launch DLLs.
+3. Select **File → Open EXE**, choose the analyzer executable, root and EXE.
+4. The frontend launches the emulator with a loopback-only RSP listener and
+   connects to it. Run or step using the toolbar.
+
+You may instead launch Sogen yourself and connect the frontend:
+
+```sh
+analyzer -d --bind 127.0.0.1 --port 28960 -e /path/to/root c:/hello.exe
+sogen-dbg --connect 28960
+```
+
+Start with a benign sample. No external services, host path mappings or sample
+uploads are configured by the frontend. Run an untrusted target only inside a
+network-isolated VM with a disposable root and no host-sensitive mounts or
+credentials. Sogen is an emulator, not a guaranteed security boundary. RSP
+has no authentication; never expose it on a public or shared network.
+
+## CPU workspace
+
+![CPU workspace with a simulated target](docs/cpu-workspace.png)
+
+Screenshot from the automated Qt test with a simulated GDB target.
+
+- Disassembly, register state, hexdump and stack in one resizable workspace
+- Red execution breakpoint addresses and highlighted current instruction
+- Changed register values marked in amber
+- Run, pause, step into and call-aware step over
+- Set/remove breakpoints, go to virtual address, follow RIP
+- Register and memory editing via double-click
+- Right-click register values to follow pointers in disassembly or memory dump
+- Breakpoint list, RSP console/error log, command bar
+
+| Shortcut | Operation |
+| --- | --- |
+| Ctrl+O | Launch EXE |
+| Ctrl+Shift+O | Connect to a local Sogen debug server |
+| F2 | Toggle execution breakpoint |
+| F7 | Step into |
+| F8 | Step over |
+| F9 | Run |
+| F12 | Pause |
+| Ctrl+G | Go to disassembly address |
+| Ctrl+D | Go to dump address |
+| Ctrl+Home | Follow RIP |
+| Ctrl+F2 | Disconnect |
+
+Command bar examples (hexadecimal addresses): `go 140001000`,
+`dump 140003000`, `bp 140001000`, `step`, `over`, `run`.
+
+The launcher owns and terminates its analyzer process on disconnect. An
+externally started analyzer is not terminated by the frontend. The initial
+implementation switches to the current instruction after an execution stop;
+memory and register editing depend on the remote stub implementing the
+corresponding RSP operations.
+
+## Architecture
+
+```text
+Qt CPU / breakpoints / log + command bar
+            |
+ single serialized worker for debugger requests
+            |
+ DebugSession (run control, breakpoint policy, snapshots of the visible state)
+            |
+ RspClient (GDB RSP, register layout, register/memory read/write, stop replies)
+            |
+ Sogen analyzer --debug (Windows user-mode emulation)
+```
+
+The execution engine runs separately from the GUI. Capstone decodes x86-64
+instructions. RSP target XML is used when advertised; otherwise the client
+assumes the standard AMD64 GDB general-register layout. Only local all-stop
+x86-64 sessions are supported.
+
+The next backend extension can use Sogen's Python bindings for Windows-specific
+metadata, hooks and actual emulator snapshots that standard RSP does not expose.
+
+## Development and tests
+
+```sh
+QT_QPA_PLATFORM=offscreen python -m pytest -q
+```
+
+Tests cover RSP framing, register XML, register/memory operations, breakpoint
+and step-over logic, executable path validation, and the Qt connect/run
+workflow. The test target is simulated; it does not execute a Windows binary
+or any malware. On the live Sogen test plan, first use a small benign EXE to
+verify initial stop, registers, software breakpoint, single step, resume and
+pause, followed by invalid-memory reads and process exit.
+
+## Roadmap
+
+- Validate the native RSP backend against upstream Sogen versions.
+- Add DLL loader support (explicit export/arguments), Windows module and thread views,
+  PEB/TEB, memory map, API and syscall trace using native Sogen capabilities.
+- Step out, run to selection, improved disassembly navigation and symbol names.
+- Snapshot and restore, reverse stepping by checkpoint/replay.
+- Python scripting, Ghidra integration and Malnix packaging.

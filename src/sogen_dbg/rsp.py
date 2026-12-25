@@ -1,0 +1,272 @@
+"""Minimal all-stop GDB RSP client. One request at a time; interrupt is separate."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+import socket
+import threading
+import xml.etree.ElementTree as ET
+
+
+class RspError(RuntimeError):
+    pass
+
+
+def frame(payload: bytes) -> bytes:
+    return b"$" + payload + b"#" + f"{sum(payload) & 255:02x}".encode()
+
+
+def decode_payload(payload: bytes) -> bytes:
+    result = bytearray()
+    i = 0
+    while i < len(payload):
+        byte = payload[i]
+        i += 1
+        if byte == 125:  # escaped byte
+            if i == len(payload):
+                raise RspError("Truncated RSP escape")
+            result.append(payload[i] ^ 32)
+            i += 1
+        elif byte == 42:  # run length: repeat previous byte count-29 times
+            if not result or i == len(payload) or payload[i] < 29:
+                raise RspError("Invalid RSP run length")
+            result.extend(bytes([result[-1]]) * (payload[i] - 29))
+            i += 1
+        else:
+            result.append(byte)
+    return bytes(result)
+
+
+@dataclass(frozen=True)
+class Register:
+    name: str
+    number: int
+    size: int
+    offset: int
+
+
+AMD64_NAMES = (
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip",
+    "eflags", "cs", "ss", "ds", "es", "fs", "gs",
+)
+
+
+def amd64_registers() -> list[Register]:
+    regs = []
+    offset = 0
+    for n, name in enumerate(AMD64_NAMES):
+        size = 8 if n < 17 else 4
+        regs.append(Register(name, n, size, offset))
+        offset += size
+    return regs
+
+
+def xml_registers(read_xml) -> list[Register]:
+    """Honor the register ordering and sizes advertised by the remote target."""
+    regs: list[Register] = []
+    seen: set[str] = set()
+    number = offset = 0
+    architecture = None
+
+    def visit(name: str):
+        nonlocal number, offset, architecture
+        if name in seen:
+            raise RspError("Recursive target XML")
+        seen.add(name)
+        root = ET.fromstring(read_xml(name))
+        for node in root.iter():
+            tag = node.tag.split("}")[-1]
+            if tag == "architecture":
+                architecture = (node.text or "").strip()
+            elif tag == "include":
+                visit(node.attrib["href"])
+            elif tag == "reg":
+                number = int(node.get("regnum", number))
+                bits = int(node.attrib["bitsize"])
+                if bits <= 0 or bits % 8:
+                    raise RspError("Unsupported register width")
+                size = bits // 8
+                regs.append(Register(node.attrib["name"], number, size, offset))
+                number += 1
+                offset += size
+
+    visit("target.xml")
+    if architecture and ("x86-64" not in architecture and "amd64" not in architecture):
+        raise RspError(f"Only x86-64 targets supported, got {architecture}")
+    if not any(r.name == "rip" and r.size == 8 for r in regs):
+        raise RspError("Remote does not expose a 64-bit RIP register")
+    return regs
+
+
+class RspClient:
+    def __init__(self, sock: socket.socket, console=None):
+        self.sock = sock
+        self.sock.settimeout(5)
+        self.console = console or (lambda _data: None)
+        self.buffer = bytearray()
+        self.regs = amd64_registers()
+        self.packet_size = 1024
+        self._send_lock = threading.Lock()
+        self._running = False
+
+    @classmethod
+    def connect(cls, port: int, console=None) -> RspClient:
+        # RSP has no authentication. Never accept a non-loopback address.
+        client = cls(socket.create_connection(("127.0.0.1", port), timeout=5), console)
+        try:
+            client.negotiate()
+        except Exception:
+            client.close()
+            raise
+        return client
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+    def _byte(self) -> int:
+        if not self.buffer:
+            data = self.sock.recv(4096)
+            if not data:
+                raise RspError("Sogen disconnected")
+            self.buffer.extend(data)
+        value = self.buffer[0]
+        del self.buffer[0]
+        return value
+
+    def _send(self, data: bytes):
+        with self._send_lock:
+            self.sock.sendall(data)
+
+    def _receive(self) -> bytes:
+        while True:
+            if self._byte() != 36:
+                continue
+            payload = bytearray()
+            while (byte := self._byte()) != 35:
+                if len(payload) >= 8 * 1024 * 1024:
+                    raise RspError("Oversize RSP packet")
+                payload.append(byte)
+            checksum = bytes([self._byte(), self._byte()])
+            if checksum.lower() != f"{sum(payload) & 255:02x}".encode():
+                self._send(b"-")
+                continue
+            self._send(b"+")
+            return decode_payload(payload)
+
+    def request(self, command: str, *, resume: bool = False) -> str:
+        data = frame(command.encode("ascii"))
+        self.sock.settimeout(None if resume else 5)
+        try:
+            for _ in range(3):
+                with self._send_lock:
+                    self.sock.sendall(data)
+                    self._running = resume
+                while (ack := self._byte()) not in (43, 45):
+                    # A reply without ACK is not valid in the negotiated ACK mode.
+                    if ack == 36:
+                        raise RspError("Remote did not acknowledge the RSP command")
+                if ack == 43:
+                    break
+            else:
+                raise RspError("Remote rejected packet checksum")
+            while True:
+                packet = self._receive()
+                if (packet.startswith(b"O") and len(packet) > 1
+                        and len(packet[1:]) % 2 == 0
+                        and re.fullmatch(b"[0-9A-Fa-f]+", packet[1:])):
+                    self.console(bytes.fromhex(packet[1:].decode()))
+                    continue
+                return packet.decode("ascii")
+        except (OSError, UnicodeError) as exc:
+            raise RspError(str(exc)) from exc
+        finally:
+            with self._send_lock:
+                self._running = False
+
+    def interrupt(self) -> bool:
+        with self._send_lock:
+            if not self._running:
+                return False
+            self.sock.sendall(b"\x03")
+            return True
+
+    def negotiate(self):
+        supported = self.request("qSupported")
+        for item in supported.split(";"):
+            if item.startswith("PacketSize="):
+                self.packet_size = max(64, min(int(item.split("=")[1], 16), 65536))
+        if "qXfer:features:read+" in supported:
+            self.regs = xml_registers(self.read_xml)
+
+    def read_xml(self, name: str) -> bytes:
+        data = bytearray()
+        while True:
+            reply = self.request(f"qXfer:features:read:{name}:{len(data):x},{min(0x800, self.packet_size // 2):x}")
+            if not reply or reply[0] not in "lm":
+                raise RspError(f"Cannot read target XML: {name}")
+            data.extend(reply[1:].encode("ascii"))
+            if reply[0] == "l":
+                return bytes(data)
+            if len(reply) == 1 or len(data) > 1024 * 1024:
+                raise RspError("Incomplete or oversized target XML")
+
+    def registers(self) -> dict[str, int | None]:
+        reply = self.request("g")
+        if not reply or re.fullmatch(r"(?:[0-9a-fA-Fx]{2})+", reply) is None:
+            raise RspError(f"Failed to read registers: {reply}")
+        values = {}
+        for reg in self.regs:
+            text = reply[reg.offset * 2:(reg.offset + reg.size) * 2]
+            values[reg.name] = (
+                int.from_bytes(bytes.fromhex(text), "little")
+                if len(text) == reg.size * 2 and "x" not in text else None
+            )
+        if values.get("rip") is None:
+            raise RspError("RIP unavailable; expected x86-64 register layout")
+        return values
+
+    def set_register(self, name: str, value: int):
+        reg = next((r for r in self.regs if r.name == name), None)
+        if reg is None or not 0 <= value < 1 << (reg.size * 8):
+            raise ValueError("Unknown register or out-of-range value")
+        raw = value.to_bytes(reg.size, "little").hex()
+        reply = self.request(f"P{reg.number:x}={raw}")
+        if reply == "":
+            block = self.request("g")
+            start, end = reg.offset * 2, (reg.offset + reg.size) * 2
+            if len(block) < end or re.fullmatch("[0-9a-fA-F]+", block) is None:
+                raise RspError("Cannot safely modify register block")
+            reply = self.request("G" + block[:start] + raw + block[end:])
+        self._ok(reply)
+
+    @staticmethod
+    def _ok(reply: str):
+        if reply != "OK":
+            raise RspError(f"Remote operation failed or unsupported: {reply!r}")
+
+    def read_memory(self, address: int, size: int) -> bytes:
+        if not 0 <= address < 2**64 or not 0 <= size <= 65536 or address + size > 2**64:
+            raise ValueError("Invalid memory read")
+        data = bytearray()
+        while len(data) < size:
+            count = min(size - len(data), max(1, self.packet_size // 2 - 16), 512)
+            reply = self.request(f"m{address + len(data):x},{count:x}")
+            if len(reply) != count * 2 or re.fullmatch("[0-9a-fA-F]+", reply) is None:
+                raise RspError(f"Unreadable memory at 0x{address + len(data):x}: {reply[:20]}")
+            data.extend(bytes.fromhex(reply))
+        return bytes(data)
+
+    def write_memory(self, address: int, data: bytes):
+        if not 0 <= address < 2**64 or not 0 < len(data) <= 256 or address + len(data) > 2**64:
+            raise ValueError("Invalid memory write")
+        if len(data) * 2 + 32 > self.packet_size:
+            raise ValueError("Write exceeds remote packet size")
+        self._ok(self.request(f"M{address:x},{len(data):x}:{data.hex()}"))
+
+    def breakpoint(self, address: int, enabled: bool):
+        self._ok(self.request(f"{'Z' if enabled else 'z'}0,{address:x},1"))
