@@ -58,9 +58,10 @@ has no authentication; never expose it on a public or shared network.
 
 ![CPU workspace with a simulated target](docs/cpu-workspace.png)
 
-Screenshot from the automated Qt test with a simulated GDB target.
+Screenshot from the automated Qt test with a simulated GDB target. A gray dot marks an available breakpoint location; a red dot marks an active execution breakpoint.
 
 - Disassembly, register state, hexdump and stack in one resizable workspace
+- Clickable breakpoint gutter on every disassembly row: gray dot to set, red dot to remove; synchronized with F2 and the breakpoint list
 - Red execution breakpoint addresses and highlighted current instruction
 - Changed register values marked in amber
 - Run, pause, step into and call-aware step over

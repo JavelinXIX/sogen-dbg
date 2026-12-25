@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QKeySequence
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
@@ -34,6 +34,28 @@ QPushButton { background: #2b4158; padding: 5px 12px; border: 1px solid #3c5774;
 QSplitter::handle { background: #303d4c; }
 QStatusBar { background: #202936; }
 """
+
+
+BP_COLUMN = 0
+ADDRESS_COLUMN = 1
+
+
+def breakpoint_icon(enabled: bool) -> QIcon:
+    """Use an icon so selected rows do not lose the breakpoint color."""
+    pixmap = QPixmap(16, 16)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#ff5968" if enabled else "#687789"))
+    diameter = 11 if enabled else 5
+    inset = (16 - diameter) // 2
+    painter.drawEllipse(inset, inset, diameter, diameter)
+    painter.end()
+    icon = QIcon()
+    for mode in (QIcon.Mode.Normal, QIcon.Mode.Selected, QIcon.Mode.Active):
+        icon.addPixmap(pixmap, mode)
+    return icon
 
 
 class Events(QObject):
@@ -138,7 +160,10 @@ class MainWindow(QMainWindow):
         self.dump_address = None
         self.code_address = None
 
-        self.disasm = table(["Address", "Bytes", "Instruction"])
+        self.disasm = table(["", "Address", "Bytes", "Instruction"])
+        self.disasm.horizontalHeader().setSectionResizeMode(BP_COLUMN, QHeaderView.ResizeMode.Fixed)
+        self.disasm.setColumnWidth(BP_COLUMN, 28)
+        self.breakpoint_icons = {enabled: breakpoint_icon(enabled) for enabled in (False, True)}
         self.regs = table(["Register", "Value"])
         self.dump = table(["Address", "Hex", "ASCII"])
         self.stack = table(["Address", "Value"])
@@ -211,7 +236,10 @@ class MainWindow(QMainWindow):
         action("goto", "Go to address…", self.goto_dialog, "Ctrl+G", menu_view)
         action("ip", "Follow RIP", self.follow_rip, "Ctrl+Home", menu_view, True)
         action("dump", "Go to dump…", self.dump_dialog, "Ctrl+D", menu_view)
-        self.disasm.doubleClicked.connect(lambda _: self.follow_selected_dump())
+        self.disasm.cellClicked.connect(self.on_disasm_click)
+        self.disasm.doubleClicked.connect(
+            lambda index: self.follow_selected_dump() if index.column() != BP_COLUMN else None
+        )
         self.regs.doubleClicked.connect(lambda _: self.edit_register())
         self.dump.doubleClicked.connect(lambda _: self.edit_memory())
         self.bps.doubleClicked.connect(lambda _: self.remove_selected_bp())
@@ -260,8 +288,12 @@ class MainWindow(QMainWindow):
             return
         self.busy = self.running = False
         self.connected = self.session.client is not None
-        if result:
+        if result and "registers" in result:
             self.render(result)
+        elif result and "breakpoints" in result:
+            # A breakpoint change only updates markers/list, preserving the CPU
+            # selection and scroll position instead of jumping back to RIP.
+            self.render_breakpoints(result["breakpoints"])
         elif not self.connected:
             self.snapshot = self.code_address = self.dump_address = None
             for widget in (self.disasm, self.regs, self.dump, self.stack, self.bps):
@@ -338,19 +370,15 @@ class MainWindow(QMainWindow):
         regs = data["registers"]
         self.snapshot = data
         rip = regs["rip"]
-        breakpoints = set(data["breakpoints"])
         fill(self.disasm, [
-            (f"{i.address:016X}", i.raw.hex(" ").upper(), f"{i.mnemonic} {i.operands}".rstrip())
+            ("", f"{i.address:016X}", i.raw.hex(" ").upper(), f"{i.mnemonic} {i.operands}".rstrip())
             for i in data["code"]
         ])
         for row, ins in enumerate(data["code"]):
-            item = self.disasm.item(row, 0)
+            item = self.disasm.item(row, ADDRESS_COLUMN)
             item.setData(Qt.ItemDataRole.UserRole, ins.address)
-            if ins.address in breakpoints:
-                item.setForeground(QColor("#ff8a96"))
-                item.setToolTip("Breakpoint")
             if ins.address == rip:
-                for col in range(3):
+                for col in range(self.disasm.columnCount()):
                     self.disasm.item(row, col).setBackground(QColor("#315575"))
                 self.disasm.selectRow(row)
         fill(self.regs, [(r.upper(), "—" if regs[r] is None else f"{regs[r]:016X}")
@@ -369,15 +397,40 @@ class MainWindow(QMainWindow):
         stack = data["stack"]
         fill(self.stack, [(f"{rsp+i:016X}", f"{int.from_bytes(stack[i:i+8], 'little'):016X}")
                           for i in range(0, len(stack)-7, 8)])
-        fill(self.bps, [(f"{address:016X}", "Execution") for address in sorted(breakpoints)])
+        self.render_breakpoints(data["breakpoints"])
         self.statusBar().showMessage(f"Stopped {data['stop_reason']} · RIP {rip:016X}")
         for error in data["errors"]:
             self.log(error)
+
+    def render_breakpoints(self, addresses):
+        breakpoints = set(addresses)
+        if self.snapshot is not None:
+            self.snapshot["breakpoints"] = sorted(breakpoints)
+        for row in range(self.disasm.rowCount()):
+            marker = self.disasm.item(row, BP_COLUMN)
+            address = self.disasm.item(row, ADDRESS_COLUMN)
+            enabled = address.data(Qt.ItemDataRole.UserRole) in breakpoints
+            marker.setIcon(self.breakpoint_icons[enabled])
+            marker.setData(Qt.ItemDataRole.UserRole, enabled)
+            marker.setToolTip("Click to remove breakpoint" if enabled else "Click to set breakpoint")
+            marker.setData(Qt.ItemDataRole.AccessibleTextRole,
+                           "Breakpoint enabled" if enabled else "Breakpoint not set")
+            address.setForeground(QColor("#ff8a96" if enabled else "#d9e2ec"))
+        fill(self.bps, [(f"{address:016X}", "Execution") for address in sorted(breakpoints)])
+
+    def on_disasm_click(self, row, column):
+        if column != BP_COLUMN or not self.actions["bp"].isEnabled():
+            return
+        item = self.disasm.item(row, ADDRESS_COLUMN)
+        if item is not None:
+            self.toggle_bp(item.data(Qt.ItemDataRole.UserRole))
 
     def selected_address(self, widget):
         row = widget.currentRow()
         if row < 0:
             return None
+        if widget is self.disasm:
+            return widget.item(row, ADDRESS_COLUMN).data(Qt.ItemDataRole.UserRole)
         return address_value(widget.item(row, 0).text())
 
     def toggle_selected(self):
@@ -388,8 +441,8 @@ class MainWindow(QMainWindow):
     def toggle_bp(self, address):
         def work():
             self.session.toggle_breakpoint(address)
-            return self.refresh()
-        if self.connected:
+            return {"breakpoints": sorted(self.session.breakpoints)}
+        if self.connected and not self.session.exited and address is not None:
             self.submit(work)
 
     def remove_selected_bp(self):
