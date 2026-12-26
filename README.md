@@ -169,14 +169,56 @@ QT_QPA_PLATFORM=offscreen python -m pytest -q
 Tests cover RSP framing, register XML, register/memory operations, breakpoint
 and step-over logic, executable path validation, qXfer module enumeration,
 PE imports/exports, the Qt connect/run and modules navigation workflows, and
-headless CLI subprocess/timeout tests. The test target is simulated; it does not execute a Windows binary
-or any malware. On the live Sogen test plan, first use a small benign EXE to
-verify initial stop, registers, software breakpoint, single step, resume and
-pause, followed by invalid-memory reads and process exit.
+headless CLI subprocess/timeout tests. The unit-test target is simulated; the separate live integration executes only our own benign Windows binaries.
+
+### Real Sogen integration (generated EXE + DLL)
+
+The live test builds two benign AMD64 PE32+ binaries from
+`tests/fixtures/sogen_live/`. The EXE imports `fixture_add` from the DLL,
+calls it with `0x1234`, stores `0x123b`, and exits with status zero.
+It does not access the network, files, registry or subprocesses.
+
+On Linux, install a MinGW-w64 x64 compiler (or use the Zig alternative) and
+prepare a **disposable, network-isolated Sogen root** containing `api-set.bin`
+and `filesys/c`. The test stages its own fixture binaries into a temporary
+guest directory.
+
+```sh
+python -m pip install -e '.[test]'
+python scripts/build_live_fixtures.py --output /tmp/sogen-dbg-fixtures
+SOGEN_ANALYZER=/path/to/analyzer \
+SOGEN_ROOT=/path/to/disposable/root \
+SOGEN_FIXTURES=/tmp/sogen-dbg-fixtures \
+python -m pytest -v -s tests/test_live_sogen.py
+```
+
+Without MinGW-w64:
+
+```sh
+python -m pip install ziglang==0.14.1
+python scripts/build_live_fixtures.py \
+  --cc 'python -m ziglang cc -target x86_64-windows-gnu' \
+  --output /tmp/sogen-dbg-fixtures
+```
+
+The live test uses the actual JSONL CLI and real Sogen GDB server:
+initial stop, executable/DLL enumeration, PE exports and resolved IAT,
+idempotent breakpoints, register and memory reads/writes, disassembly,
+breakpoint hits at the EXE entry and DLL export, single-step, return value,
+and clean process exit. Normal unit tests skip this integration if none of
+the three environment variables is provided; partial configuration fails.
+
+The **Live Sogen integration** GitHub Actions workflow compiles these fixtures
+and runs the test against a pinned upstream Sogen revision. It tries upstream
+CI artifacts first (an optional `SOGEN_ARTIFACT_TOKEN` can grant read access);
+when they expire or cannot be accessed, it builds the pinned source and
+downloads the official published Windows root. The fallback root may track a
+newer upstream revision. The job uploads only the self-built test EXE/DLL,
+test results, and analyzer diagnostics, not the Windows root.
 
 ## Roadmap
 
-- Validate the native RSP backend against upstream Sogen versions.
+- Extend real Sogen integration coverage across upstream versions.
 - Add DLL loader support (explicit export/arguments), Windows thread views,
   PEB/TEB, memory map, API and syscall trace using native Sogen capabilities.
 - Step out, run to selection, improved disassembly navigation and symbol names.

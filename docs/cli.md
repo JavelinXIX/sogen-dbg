@@ -173,14 +173,6 @@ real subprocess: request IDs and output framing, module/API queries, run control
 memory/register editing, idempotent breakpoints and timeout recovery. The
 GitHub Actions headless job runs without PySide6.
 
-An optional smoke test can use a **benign** real PE and an already prepared,
-isolated Sogen root (no download is performed by the test):
-
-```sh
-SOGEN_ANALYZER=/path/to/analyzer \
-SOGEN_ROOT=/path/to/root \
-SOGEN_TEST_EXE=/path/to/root/filesys/c/hello.exe \
-pytest -q tests/test_cli.py -k benign_launch
-```
-
-The live test is skipped unless all three variables are explicitly set.
+For a real-engine integration test, build the repository's own benign EXE/DLL
+and run the procedure in [README.md](../README.md#real-sogen-integration-generated-exe--dll).
+No external sample is required. The live test uses the same CLI rather than a mock RSP server.

@@ -1,0 +1,129 @@
+name: Live Sogen integration
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  # Pin an upstream main revision. Its CI artifacts are short-lived; when
+  # unavailable, build the very same revision and download the official root.
+  SOGEN_REVISION: 22505009a8273be0c1254dc2802b879804d4cb2a
+  SOGEN_UPSTREAM_RUN: "51811304043"
+
+jobs:
+  live-sogen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install debugger and cross-compiler
+        run: |
+          python -m pip install -e '.[test]' ziglang==0.14.1
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends liburing2
+      - name: Build benign Windows x64 test binaries
+        run: |
+          python scripts/build_live_fixtures.py --cc 'python -m ziglang cc -target x86_64-windows-gnu' --output "$RUNNER_TEMP/fixtures"
+          echo "SOGEN_FIXTURES=$RUNNER_TEMP/fixtures" >> "$GITHUB_ENV"
+      - name: Download pinned upstream Linux analyzer
+        id: upstream_engine
+        continue-on-error: true
+        uses: pyTooling/download-artifact@v8
+        with:
+          github-token: ${{ secrets.SOGEN_ARTIFACT_TOKEN || github.token }}
+          repository: momo5502/sogen
+          run-id: ${{ env.SOGEN_UPSTREAM_RUN }}
+          name: Linux x86_64 Clang Release Artifacts
+          path: ${{ runner.temp }}/sogen
+      - name: Download pinned upstream Windows root
+        id: upstream_root
+        continue-on-error: true
+        uses: pyTooling/download-artifact@v8
+        with:
+          github-token: ${{ secrets.SOGEN_ARTIFACT_TOKEN || github.token }}
+          repository: momo5502/sogen
+          run-id: ${{ env.SOGEN_UPSTREAM_RUN }}
+          name: Windows 2025 Emulation Root
+          path: ${{ runner.temp }}/sogen-root
+      - name: Check downloaded artifacts
+        id: upstream
+        run: |
+          mkdir -p "$RUNNER_TEMP/sogen" "$RUNNER_TEMP/sogen-root"
+          if test -f "$RUNNER_TEMP/sogen/analyzer"; then
+            chmod +x "$RUNNER_TEMP/sogen/analyzer"
+            echo "analyzer=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "analyzer=false" >> "$GITHUB_OUTPUT"
+          fi
+          if test -f "$RUNNER_TEMP/sogen-root/api-set.bin"; then
+            echo "root=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "root=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check out pinned upstream source if necessary
+        if: steps.upstream.outputs.analyzer != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: momo5502/sogen
+          ref: ${{ env.SOGEN_REVISION }}
+          path: upstream-sogen
+          submodules: recursive
+          persist-credentials: false
+      - name: Build native Sogen analyzer from source
+        if: steps.upstream.outputs.analyzer != 'true'
+        working-directory: upstream-sogen
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
+          sudo bash "$RUNNER_TEMP/llvm.sh" 22
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 liburing-dev
+          CC=clang-22 CXX=clang++-22 cmake --preset=release \
+            -DCMAKE_BUILD_TYPE=Release -DSOGEN_ENABLE_RUST_CODE=OFF \
+            -DSOGEN_ENABLE_SDL3=OFF -DSOGEN_ENABLE_STEAM=OFF \
+            -DSOGEN_ENABLE_PYTHON_BINDINGS=OFF
+          cmake --build --preset=release --target analyzer --parallel 2
+          cp -a build/release/artifacts/. "$RUNNER_TEMP/sogen/"
+      - name: Get official published Windows emulation root if necessary
+        if: steps.upstream.outputs.root != 'true'
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 https://sogen.dev/root.zip -o "$RUNNER_TEMP/root.zip"
+          unzip -q "$RUNNER_TEMP/root.zip" -d "$RUNNER_TEMP/published-root"
+          echo "SOGEN_ROOT=$RUNNER_TEMP/published-root/root" >> "$GITHUB_ENV"
+      - name: Set root from pinned upstream artifact
+        if: steps.upstream.outputs.root == 'true'
+        run: echo "SOGEN_ROOT=$RUNNER_TEMP/sogen-root" >> "$GITHUB_ENV"
+      - name: Verify environment and run real emulator tests
+        run: |
+          set -euo pipefail
+          real_analyzer="$RUNNER_TEMP/sogen/analyzer"
+          test -x "$real_analyzer"
+          test -f "$SOGEN_ROOT/api-set.bin"
+          test -d "$SOGEN_ROOT/filesys/c"
+          # Forward all CLI launch arguments to the real engine, retaining
+          # its diagnostics even though the normal frontend suppresses them.
+          printf '#!/bin/bash\nexec "%s" "$@" >> "%s" 2>&1\n' \
+            "$real_analyzer" "$RUNNER_TEMP/analyzer.log" > "$RUNNER_TEMP/log-analyzer"
+          chmod +x "$RUNNER_TEMP/log-analyzer"
+          export SOGEN_ANALYZER="$RUNNER_TEMP/log-analyzer"
+          python -m pytest -v -s tests/test_live_sogen.py --junitxml="$RUNNER_TEMP/live-results.xml"
+      - name: Show analyzer diagnostics
+        if: always()
+        run: |
+          if test -f "$RUNNER_TEMP/analyzer.log"; then tail -n 200 "$RUNNER_TEMP/analyzer.log"; fi
+      - name: Preserve built test binaries and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-sogen-fixtures-and-results
+          path: |
+            ${{ runner.temp }}/fixtures/*.exe
+            ${{ runner.temp }}/fixtures/*.dll
+            ${{ runner.temp }}/live-results.xml
+            ${{ runner.temp }}/analyzer.log

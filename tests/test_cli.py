@@ -210,22 +210,3 @@ class CliTests(unittest.TestCase):
         finally:
             server.close()
 
-
-@unittest.skipUnless(all(os.getenv(var) for var in ("SOGEN_ANALYZER", "SOGEN_ROOT", "SOGEN_TEST_EXE")),
-                     "Live smoke test needs SOGEN_ANALYZER, SOGEN_ROOT, SOGEN_TEST_EXE (benign x64 EXE)")
-class LiveSogenCliSmokeTest(unittest.TestCase):
-    def test_benign_launch(self):
-        # The caller supplies a disposable, network-isolated emulation root and
-        # explicitly selects a benign PE. This test never downloads or runs malware.
-        completed = subprocess.run(
-            cli_args("--analyzer", os.environ["SOGEN_ANALYZER"],
-                     "--root", os.environ["SOGEN_ROOT"], "--exe", os.environ["SOGEN_TEST_EXE"],
-                     "--request", '{"id":1,"op":"context"}',
-                     "--request", '{"id":2,"op":"step","timeout_ms":2000}',
-                     "--request", '{"id":3,"op":"quit"}'),
-            text=True, capture_output=True, timeout=45)
-        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        replies = parse_output(completed)
-        self.assertEqual(len(replies), 3)
-        self.assertIsNotNone(replies[0]["result"]["registers"]["rip"])
-        self.assertTrue(replies[1]["ok"])
