@@ -37,7 +37,7 @@ class LiveCli:
         reply = json.loads(line)
         assert reply["id"] == self.counter and reply["ok"], (request, reply)
         result = reply["result"]
-        if op in {"status", "run", "step", "step_over", "breakpoint_add", "breakpoint_remove"}:
+        if op in {"status", "run", "step", "step_over", "step_out", "run_async", "pause", "wait", "breakpoint_add", "breakpoint_remove"}:
             print(f"{op}: {result}", flush=True)
         return result
 
@@ -106,6 +106,8 @@ def test_real_sogen_exe_dll_debugging():
             entry = export_address(exe_api, "fixture_entry")
             marker = export_address(exe_api, "fixture_marker")
             result_address = export_address(exe_api, "fixture_result")
+            gate = export_address(exe_api, "fixture_gate")
+            spin = export_address(exe_api, "fixture_spin")
             assert cli.call("breakpoint_add", address=entry)["changed"]
             assert not cli.call("breakpoint_add", address=entry)["changed"]
             cli.reach(entry)
@@ -134,6 +136,23 @@ def test_real_sogen_exe_dll_debugging():
             assert read_u64(cli, result_address) == 0x8877665544332211
             cli.call("write_memory", address=result_address, data=(0xfeedface).to_bytes(8, "little").hex())
 
+            # First DLL call: stop on the call instruction itself and Step Over.
+            entry_code = cli.call("disassemble", address=entry, size=128)["instructions"]
+            first_call = next(i for i in entry_code if i["is_call"])
+            call_address = first_call["address"]
+            fallthrough = hex(int(call_address, 16) + len(bytes.fromhex(first_call["bytes"])))
+            assert cli.call("breakpoint_add", address=call_address)["changed"]
+            cli.reach(call_address)
+            before_over = cli.call("registers")["registers"]
+            over = cli.call("step_over", timeout_ms=15_000)
+            assert over["execution"]["completed"] and over["rip"] == fallthrough, over
+            assert cli.call("registers")["registers"]["rsp"] == before_over["rsp"]
+            assert cli.call("registers")["registers"]["rax"] == "0x1118"
+            assert cli.call("breakpoints")["addresses"] == [call_address]
+            assert cli.call("breakpoint_remove", address=call_address)["changed"]
+            print("Step Over completed at exact fallthrough; user breakpoint preserved", flush=True)
+
+            # Second DLL call: stop at the export and Step Out from its body.
             assert cli.call("breakpoint_add", address=add)["changed"]
             assert cli.call("breakpoint_add", address=marker)["changed"]
             cli.reach(add)
@@ -141,13 +160,46 @@ def test_real_sogen_exe_dll_debugging():
             code = cli.call("disassemble", address=add, size=32)["instructions"]
             assert code and code[0]["address"] == add and code[0]["bytes"], code
             assert cli.call("breakpoint_remove", address=add)["changed"]
-            stepped = cli.call("step", timeout_ms=15_000)
-            assert not stepped["timed_out"] and not stepped["exited"] and stepped["rip"] != add, stepped
+            entry_rsp = int(cli.call("registers")["registers"]["rsp"], 16)
+            return_address = hex(read_u64(cli, hex(entry_rsp)))
+            # Ensure the callee actually allocates stack before Step Out.
+            for step_index in range(10):
+                stepped = cli.call("step", timeout_ms=15_000)
+                assert not stepped["timed_out"] and not stepped["exited"] and stepped["rip"] != add, stepped
+                if step_index >= 2 and int(cli.call("registers")["registers"]["rsp"], 16) <= entry_rsp - 32:
+                    break
+            else:
+                pytest.fail("fixture_add did not allocate a stack frame")
+            out = cli.call("step_out", timeout_ms=15_000)
+            assert out["execution"]["completed"] and out["rip"] == return_address, out
+            assert int(cli.call("registers")["registers"]["rsp"], 16) == entry_rsp + 8
+            assert cli.call("registers")["registers"]["rax"] == "0x123b"
+            assert cli.call("breakpoints")["addresses"] == [marker]
+            print("Step Out recovered caller RIP/RSP from a nonempty x64 stack frame", flush=True)
             cli.reach(marker)
             assert read_u64(cli, result_address) == 0x123b
             print("DLL result verified: 0x123b", flush=True)
             assert cli.call("breakpoint_remove", address=marker)["changed"]
             assert cli.call("breakpoints")["addresses"] == []
+            assert cli.call("breakpoint_add", address=spin)["changed"]
+            cli.reach(spin)
+            assert cli.call("breakpoint_remove", address=spin)["changed"]
+            assert read_u64(cli, gate) == 0
+            started = cli.call("run_async", timeout_ms=15_000)
+            assert started["running"]
+            # Let the real CPU engine enter the volatile busy loop. The gate
+            # prevents normal completion even on a very fast runner.
+            time.sleep(0.25)
+            assert cli.call("status")["running"]
+            paused = cli.call("pause")
+            assert paused["pause_requested"] and not paused["running"], paused
+            assert not paused["exited"] and not paused["timed_out"], paused
+            assert paused["execution"]["pause_requested"] and paused["rip"], paused
+            assert int(spin, 16) <= int(paused["rip"], 16) < int(spin, 16) + 64, paused
+            assert cli.call("registers")["registers"]["rip"] == paused["rip"]
+            assert read_u64(cli, gate) == 0
+            cli.call("write_memory", address=gate, data=(1).to_bytes(8, "little").hex())
+            print("Pause confirmed real Sogen stopped inside the loop; resumed after gate release", flush=True)
             state = cli.reach()
             assert state["stop_reason"].startswith("W00"), state
             assert cli.call("quit")["closed"]

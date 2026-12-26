@@ -12,6 +12,10 @@ class RspError(RuntimeError):
     pass
 
 
+class ResumeCancelled(RspError):
+    """A pause was requested before the resume packet was sent."""
+
+
 def frame(payload: bytes) -> bytes:
     return b"$" + payload + b"#" + f"{sum(payload) & 255:02x}".encode()
 
@@ -125,6 +129,7 @@ class RspClient:
         self.features: set[str] = set()
         self._send_lock = threading.Lock()
         self._running = False
+        self._interrupt_sent = False
 
     @classmethod
     def connect(cls, port: int, console=None) -> RspClient:
@@ -175,20 +180,23 @@ class RspClient:
             self._send(b"+")
             return decode_payload(payload)
 
-    def request(self, command: str, *, resume: bool = False) -> str:
+    def request(self, command: str, *, resume: bool = False, cancel=None) -> str:
         try:
-            return self.request_bytes(command, resume=resume).decode("ascii")
+            return self.request_bytes(command, resume=resume, cancel=cancel).decode("ascii")
         except UnicodeError as exc:
             raise RspError(str(exc)) from exc
 
-    def request_bytes(self, command: str, *, resume: bool = False) -> bytes:
+    def request_bytes(self, command: str, *, resume: bool = False, cancel=None) -> bytes:
         data = frame(command.encode("ascii"))
         self.sock.settimeout(None if resume else 5)
         try:
             for _ in range(3):
                 with self._send_lock:
+                    if resume and cancel is not None and cancel.is_set():
+                        raise ResumeCancelled("Pause before resume")
                     self.sock.sendall(data)
                     self._running = resume
+                    self._interrupt_sent = False
                 while (ack := self._byte()) not in (43, 45):
                     # A reply without ACK is not valid in the negotiated ACK mode.
                     if ack == 36:
@@ -215,7 +223,9 @@ class RspClient:
         with self._send_lock:
             if not self._running:
                 return False
-            self.sock.sendall(b"\x03")
+            if not self._interrupt_sent:
+                self.sock.sendall(b"\x03")
+                self._interrupt_sent = True
             return True
 
     def negotiate(self):

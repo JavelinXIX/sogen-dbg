@@ -27,7 +27,7 @@ class UiTests(unittest.TestCase):
             self.assertEqual(window.toolbar.toolButtonStyle(),
                              Qt.ToolButtonStyle.ToolButtonIconOnly)
             expected = ["launch", "attach", "disconnect", "run", "pause",
-                        "step", "over", "bp", "ip", "goto", "dump"]
+                        "step", "over", "out", "bp", "ip", "goto", "dump"]
             self.assertEqual([a for a in window.toolbar.actions() if not a.isSeparator()],
                              [window.actions[key] for key in expected])
             for key in expected:
@@ -111,6 +111,17 @@ class UiTests(unittest.TestCase):
                              Qt.MouseButton.LeftButton)
             wait()
             self.assertEqual(window.snapshot["registers"]["rip"], 0x1005)
+            self.assertTrue(window.actions["out"].isEnabled())
+            self.assertEqual(window.actions["out"].shortcut().toString(), "Ctrl+F9")
+            server.hold_continue = True
+            window.actions["run"].trigger()
+            self.assertTrue(window.actions["pause"].isEnabled())
+            # Click Pause immediately: the target may not have resumed yet.
+            window.actions["pause"].trigger()
+            wait()
+            self.assertEqual(window.state_label.text(), "Paused")
+            self.assertFalse(window.actions["pause"].isEnabled())
+            self.assertTrue(window.actions["out"].isEnabled())
             # Optional visual artifact for local review only.
             if screenshot := os.getenv("SOGEN_DBG_SCREENSHOT"):
                 click(window.disasm.item(1, BP_COLUMN))

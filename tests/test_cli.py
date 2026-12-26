@@ -186,6 +186,54 @@ class CliTests(unittest.TestCase):
         finally:
             server.close()
 
+    def test_async_pause_and_wait(self):
+        server = FakeRsp()
+        server.hold_continue = True
+        process = subprocess.Popen(cli_args("--connect", str(server.port)),
+                                   text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE)
+        try:
+            def req(op, **kwargs):
+                process.stdin.write(json.dumps({"op": op, **kwargs}) + "\n")
+                process.stdin.flush()
+                self.assertTrue(select.select([process.stdout], [], [], 6)[0], op)
+                return json.loads(process.stdout.readline())
+
+            self.assertTrue(req("run_async")["result"]["running"])
+            self.assertTrue(server.resumed.wait(2))
+            self.assertTrue(req("status")["result"]["running"])
+            self.assertTrue(req("wait", timeout_ms=0)["result"]["running"])
+            self.assertFalse(req("registers")["ok"])  # No RSP traffic while running.
+            paused = req("pause")["result"]
+            self.assertTrue(paused["pause_requested"])
+            self.assertFalse(paused["running"])
+            self.assertEqual(paused["stop_reason"], "T02")
+            self.assertTrue(req("registers")["ok"])
+            self.assertFalse(req("pause")["result"]["pause_requested"])
+            self.assertTrue(req("quit")["ok"])
+            self.assertEqual(process.wait(timeout=5), 1)  # Expected rejected read above.
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=5)
+            server.close()
+
+    def test_async_immediate_pause(self):
+        server = FakeRsp()
+        server.hold_continue = True
+        try:
+            completed = subprocess.run(cli_args("--connect", str(server.port),
+                         "--request", '{"op":"run_async"}',
+                         "--request", '{"op":"pause"}',
+                         "--request", '{"op":"status"}'),
+                         text=True, capture_output=True, timeout=10)
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            replies = parse_output(completed)
+            self.assertTrue(replies[1]["result"]["pause_requested"])
+            self.assertFalse(replies[2]["result"]["running"])
+        finally:
+            server.close()
+
     def test_interactive_process_stream(self):
         server = FakeRsp()
         try:

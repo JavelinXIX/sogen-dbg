@@ -33,4 +33,4 @@ jobs:
         run: |
           python -c 'import importlib.util; assert importlib.util.find_spec("PySide6") is None'
           sogen-dbg-cli --describe
-          python -m pytest -q tests/test_cli.py tests/test_rsp.py tests/test_session.py tests/test_modules.py tests/test_live_sogen.py
+          python -m pytest -q tests/test_cli.py tests/test_rsp.py tests/test_session.py tests/test_modules.py tests/test_unwind.py tests/test_live_sogen.py

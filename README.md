@@ -84,7 +84,7 @@ Screenshot from the automated Qt test with a simulated GDB target. A gray dot ma
 - Clickable breakpoint gutter on every disassembly row: gray dot to set, red dot to remove; synchronized with F2 and the breakpoint list
 - Red execution breakpoint addresses and highlighted current instruction
 - Changed register values marked in amber
-- Run, pause, step into and call-aware step over
+- Run, pause, step into, call-aware step over and PE-aware step out
 - Set/remove breakpoints, go to virtual address, follow RIP
 - Register and memory editing via double-click
 - Right-click register values to follow pointers in disassembly or memory dump
@@ -97,6 +97,7 @@ Screenshot from the automated Qt test with a simulated GDB target. A gray dot ma
 | F2 | Toggle execution breakpoint |
 | F7 | Step into |
 | F8 | Step over |
+| Ctrl+F9 | Step out |
 | F9 | Run |
 | F12 | Pause |
 | Ctrl+G | Go to disassembly address |
@@ -105,13 +106,31 @@ Screenshot from the automated Qt test with a simulated GDB target. A gray dot ma
 | Ctrl+F2 | Disconnect |
 
 Command bar examples (hexadecimal addresses): `go 140001000`,
-`dump 140003000`, `bp 140001000`, `step`, `over`, `run`.
+`dump 140003000`, `bp 140001000`, `step`, `over`, `out`, `run`.
 
 The launcher owns and terminates its analyzer process on disconnect. An
 externally started analyzer is not terminated by the frontend. The initial
 implementation switches to the current instruction after an execution stop;
 memory and register editing depend on the remote stub implementing the
 corresponding RSP operations.
+
+### Execution control
+
+Step Over runs to the instruction following a CALL, or single-steps a
+non-CALL instruction. Step Out recovers the caller return address and expected
+stack pointer using mapped Windows AMD64 PE exception/unwind metadata
+(including partial prologues and standard RET epilogues). ABI-conforming leaf
+functions without an exception entry use the stack return address. Unknown
+images, chained/version-2 unwind records, machine frames and unsupported
+epilogues fail explicitly; handwritten or malformed code that does not follow
+the ABI cannot be unwound reliably. Dynamic/JIT unwind tables are not supported.
+
+Over/Out use temporary execution breakpoints, preserve user breakpoints and
+stop on intervening breakpoints, library events, exceptions or Pause rather
+than silently continuing. Ctrl+F9 invokes Step Out; F12 interrupts a running
+operation, even when the worker has not yet sent its resume packet.
+See [CLI asynchronous execution](docs/cli.md#asynchronous-execution-and-pause)
+for programmatic Pause.
 
 ## Modules and APIs
 
@@ -175,7 +194,8 @@ headless CLI subprocess/timeout tests. The unit-test target is simulated; the se
 
 The live test builds two benign AMD64 PE32+ binaries from
 `tests/fixtures/sogen_live/`. The EXE imports `fixture_add` from the DLL,
-calls it with `0x1234`, stores `0x123b`, and exits with status zero.
+calls it twice, stores `0x123b` from the second call, waits in a benign volatile
+loop until the debugger releases a memory flag, then exits with status zero.
 It does not access the network, files, registry or subprocesses.
 
 On Linux, install a MinGW-w64 x64 compiler (or use the Zig alternative) and
@@ -204,8 +224,9 @@ python scripts/build_live_fixtures.py \
 The live test uses the actual JSONL CLI and real Sogen GDB server:
 initial stop, executable/DLL enumeration, PE exports and resolved IAT,
 idempotent breakpoints, register and memory reads/writes, disassembly,
-breakpoint hits at the EXE entry and DLL export, single-step, return value,
-and clean process exit. Normal unit tests skip this integration if none of
+breakpoint hits at the EXE entry and DLL export, single-step, Step Over at
+a real DLL call, Step Out inside a frame with allocated stack, asynchronous
+Pause inside a volatile loop, return value, and clean process exit. Normal unit tests skip this integration if none of
 the three environment variables is provided; partial configuration fails.
 
 The **Live Sogen integration** GitHub Actions workflow compiles these fixtures
@@ -221,6 +242,6 @@ test results, and analyzer diagnostics, not the Windows root.
 - Extend real Sogen integration coverage across upstream versions.
 - Add DLL loader support (explicit export/arguments), Windows thread views,
   PEB/TEB, memory map, API and syscall trace using native Sogen capabilities.
-- Step out, run to selection, improved disassembly navigation and symbol names.
+- Run to selection, improved disassembly navigation and symbol names.
 - Snapshot and restore, reverse stepping by checkpoint/replay.
 - Python scripting, Ghidra integration and Malnix packaging.

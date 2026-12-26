@@ -7,10 +7,12 @@ import socket
 import struct
 import subprocess
 import time
+import threading
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_GRP_CALL
-from .rsp import RspClient, RspError
+from .rsp import RspClient, RspError, ResumeCancelled
 from .modules import Module, loaded_modules, inspect_module
+from .unwind import caller_return
 
 REGISTERS = [
     "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
@@ -84,6 +86,10 @@ class DebugSession:
         self.exited = False
         self._module_revision = 0
         self._module_state = None
+        self._execution_lock = threading.Lock()
+        self._pause_requested = threading.Event()
+        self._executing = False
+        self.last_execution = None
 
     def attach(self, port: int):
         if self.client:
@@ -141,6 +147,7 @@ class DebugSession:
         self.stop_reason = ""
         self.exited = False
         self._module_state = None
+        self.last_execution = None
 
     def _client(self) -> RspClient:
         if not self.client or self.exited:
@@ -207,6 +214,24 @@ class DebugSession:
                 break
         return bytes(result)
 
+    def begin_execution(self):
+        """Reserve the run before scheduling a worker, so early Pause is not lost."""
+        with self._execution_lock:
+            if self._executing:
+                raise RspError("Execution already in progress")
+            self._client()
+            self._pause_requested.clear()
+            self._executing = True
+            self.last_execution = None
+
+    def end_execution(self):
+        with self._execution_lock:
+            self._executing = False
+
+    def _resume(self, command):
+        return self._stop(self._client().request(command, resume=True,
+                                                 cancel=self._pause_requested))
+
     def _step(self):
         client = self._client()
         ip = client.registers()["rip"]
@@ -214,56 +239,114 @@ class DebugSession:
         if had_breakpoint:
             client.breakpoint(ip, False)
         try:
-            return self._stop(client.request("s", resume=True))
+            return self._resume("s")
         finally:
             if had_breakpoint and not self.exited:
-                client.breakpoint(ip, True)
+                self._restore_breakpoint(client, ip, True)
+
+    def _restore_breakpoint(self, client, address, enabled):
+        # An unknown remote breakpoint state must not be silently retained.
+        try:
+            client.breakpoint(address, enabled)
+        except (OSError, RspError):
+            self.disconnect()
+            raise RspError("Breakpoint cleanup failed; debugger disconnected") from None
 
     @staticmethod
     def _is_trap(reply: str):
-        return reply.startswith(("S05", "T05"))
+        return reply.startswith(("S05", "T05")) and "library:" not in reply
+
+    @staticmethod
+    def _thread(reply):
+        return next((field[7:] for field in reply[3:].split(";") if field.startswith("thread:")), None)
 
     def _continue(self):
         client = self._client()
         if client.registers()["rip"] in self.breakpoints:
             reply = self._step()
-            if self.exited or not self._is_trap(reply):
+            if self.exited or not self._is_trap(reply) or self._pause_requested.is_set():
                 return reply
             if client.registers()["rip"] in self.breakpoints:
                 return reply
-        return self._stop(client.request("c", resume=True))
+        return self._resume("c")
 
-    def run(self, mode: str):
-        if mode == "step":
-            return self._step()
-        if mode == "continue":
-            return self._continue()
-        if mode != "over":
-            raise ValueError("Unknown execution mode")
+    def _run_to(self, target, expected_rsp, thread):
+        """Use an ephemeral breakpoint; respect intervening user/library stops."""
         client = self._client()
-        ip = client.registers()["rip"]
-        insns = disassemble(self.read_window(ip, 15), ip)
-        if not insns or not insns[0].call:
-            return self._step()
-        next_ip = ip + len(insns[0].raw)
-        temporary = next_ip not in self.breakpoints
+        temporary = target not in self.breakpoints
         if temporary:
-            client.breakpoint(next_ip, True)
+            client.breakpoint(target, True)
         try:
-            # If currently at a breakpoint, execute the call once first.
-            if ip in self.breakpoints:
+            if client.registers()["rip"] in self.breakpoints:
                 reply = self._step()
-                if self.exited or not self._is_trap(reply):
-                    return reply
-                if client.registers()["rip"] in self.breakpoints | {next_ip}:
-                    return reply
-            return self._stop(client.request("c", resume=True))
+                if self.exited or not self._is_trap(reply) or self._pause_requested.is_set():
+                    return reply, False
+                if client.registers()["rip"] in self.breakpoints | {target}:
+                    return reply, self._at_target(target, expected_rsp, thread)
+            reply = self._resume("c")
+            return reply, self._at_target(target, expected_rsp, thread)
         finally:
-            if temporary and not self.exited:
-                client.breakpoint(next_ip, False)
+            if temporary and not self.exited and self.client is client:
+                self._restore_breakpoint(client, target, False)
+
+    def _at_target(self, target, expected_rsp, thread):
+        if self.exited or not self._is_trap(self.stop_reason):
+            return False
+        regs = self.registers()
+        current_thread = self._thread(self.stop_reason)
+        return (regs["rip"] == target and regs.get("rsp") == expected_rsp
+                and (thread is None or current_thread == thread))
+
+    def run(self, mode: str, *, prepared=False):
+        if not prepared:
+            self.begin_execution()
+        target = None
+        completed = False
+        try:
+            if mode == "step":
+                reply = self._step()
+                completed = self._is_trap(reply)
+            elif mode == "continue":
+                reply = self._continue()
+            elif mode in ("over", "out"):
+                regs = self.registers()
+                thread = self._thread(self.stop_reason)
+                if mode == "over":
+                    ip = regs["rip"]
+                    insns = disassemble(self.read_window(ip, 15), ip)
+                    if not insns or not insns[0].call:
+                        reply = self._step()
+                        completed = self._is_trap(reply)
+                        return reply
+                    target, expected_rsp = ip + len(insns[0].raw), regs["rsp"]
+                else:
+                    modules = self.modules()
+                    if not modules["available"]:
+                        raise RspError("Step out: loaded PE images unavailable")
+                    target, expected_rsp = caller_return(self.read_memory, modules["items"], regs)
+                reply, completed = self._run_to(target, expected_rsp, thread)
+            else:
+                raise ValueError("Unknown execution mode")
+            return reply
+        except ResumeCancelled:
+            # No resume was sent; retain the last real stop reply.
+            return self.stop_reason
+        finally:
+            with self._execution_lock:
+                paused = self._pause_requested.is_set()
+                self.last_execution = {"mode": mode, "target": target,
+                                       "completed": completed and not paused,
+                                       "pause_requested": paused}
+                self._executing = False
 
     def pause(self) -> bool:
-        return bool(self.client and self.client.interrupt())
+        with self._execution_lock:
+            if not self._executing or not self.client:
+                return False
+            self._pause_requested.set()
+            # If no resume packet is in flight, its send path sees this event.
+            self.client.interrupt()
+            return True
 
     def modules(self, *, force=False):
         if self._module_state is not None and not force:

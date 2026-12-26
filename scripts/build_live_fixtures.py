@@ -29,7 +29,7 @@ def main():
     dest = args.output.resolve()
     dest.mkdir(parents=True, exist_ok=True)
     cc = shlex.split(args.cc)
-    common = ["-O0", "-ffreestanding", "-fno-stack-protector", "-nostdlib"]
+    common = ["-O0", "-ffreestanding", "-funwind-tables", "-fno-sanitize=all", "-fno-stack-protector", "-nostdlib"]
     dll = dest / f"{BASENAME}.dll"
     exe = dest / f"{BASENAME}.exe"
     implib = dest / f"lib{BASENAME}.a"

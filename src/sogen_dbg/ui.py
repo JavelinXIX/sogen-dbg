@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 from . import __version__
 from .icons import debugger_icon
+from .rsp import RspError
 from .session import DebugSession, REGISTERS, address_value
 
 STYLE = """
@@ -257,7 +258,7 @@ class MainWindow(QMainWindow):
         cmd = QHBoxLayout()
         cmd.addWidget(QLabel("Command"))
         self.command = QLineEdit()
-        self.command.setPlaceholderText("go 140001000 | dump 140003000 | bp 140001000 | step | run")
+        self.command.setPlaceholderText("go 140001000 | dump 140003000 | bp 140001000 | step | over | out | run")
         self.command.returnPressed.connect(self.on_command)
         cmd.addWidget(self.command, 1)
         layout.addLayout(cmd)
@@ -321,6 +322,7 @@ class MainWindow(QMainWindow):
         menu_debug.addSeparator()
         action("step", "Step into", lambda: self.execute("step"), "F7", menu_debug, "step")
         action("over", "Step over", lambda: self.execute("over"), "F8", menu_debug, "over")
+        action("out", "Step out", lambda: self.execute("out"), "Ctrl+F9", menu_debug, "out")
         menu_debug.addSeparator()
         action("bp", "Toggle breakpoint", self.toggle_selected, "F2", menu_debug, "breakpoint")
 
@@ -329,7 +331,7 @@ class MainWindow(QMainWindow):
         for group in (
             ("launch", "attach", "disconnect"),
             ("run", "pause"),
-            ("step", "over"),
+            ("step", "over", "out"),
             ("bp",),
             ("ip", "goto", "dump"),
         ):
@@ -371,7 +373,7 @@ class MainWindow(QMainWindow):
 
     def update_actions(self):
         ready = self.connected and not self.busy and not self.session.exited
-        for name in ("run", "step", "over", "bp", "goto", "ip", "dump"):
+        for name in ("run", "step", "over", "out", "bp", "goto", "ip", "dump"):
             self.actions[name].setEnabled(ready)
         for name in ("launch", "attach"):
             self.actions[name].setEnabled(not self.connected and not self.busy)
@@ -408,6 +410,9 @@ class MainWindow(QMainWindow):
         self.connected = self.session.client is not None
         if result and "registers" in result:
             self.render(result)
+            execution = self.session.last_execution
+            if execution and execution["mode"] in ("over", "out") and not execution["completed"]:
+                self.statusBar().showMessage("Stopped before step target (breakpoint, event or pause).")
         elif result and "module_state" in result:
             self.render_modules(result["module_state"])
         elif result and "module_apis" in result:
@@ -477,16 +482,21 @@ class MainWindow(QMainWindow):
         if not self.connected or self.busy or self.session.exited:
             return
         self.code_address = None
+        try:
+            self.session.begin_execution()
+        except RspError as exc:
+            self.statusBar().showMessage(str(exc))
+            return
 
         def work():
-            self.session.run(mode)
+            self.session.run(mode, prepared=True)
             return self.refresh()
         self.submit(work, running=True)
 
     def pause(self):
         try:
-            if not self.session.pause():
-                self.statusBar().showMessage("No resume packet in flight; try Pause again.")
+            if self.session.pause():
+                self.statusBar().showMessage("Pause requested…")
         except OSError as exc:
             self.statusBar().showMessage(str(exc))
 
@@ -837,13 +847,13 @@ class MainWindow(QMainWindow):
         if not text or self.busy or not self.connected:
             return
         try:
-            if len(text) == 1 and text[0] in ("run", "step", "over"):
+            if len(text) == 1 and text[0] in ("run", "step", "over", "out"):
                 self.execute("continue" if text[0] == "run" else text[0])
             elif len(text) == 2 and text[0] in ("go", "dump", "bp"):
                 {"go": self.goto, "dump": self.goto_dump, "bp": self.toggle_bp}[text[0]](
                     address_value(text[1]))
             else:
-                raise ValueError("Unknown command. Use run, step, over, go, dump or bp.")
+                raise ValueError("Unknown command. Use run, step, over, out, go, dump or bp.")
             self.command.clear()
         except ValueError as exc:
             self.statusBar().showMessage(str(exc))
