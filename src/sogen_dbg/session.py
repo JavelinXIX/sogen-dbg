@@ -154,13 +154,34 @@ class DebugSession:
         self._module_state = None
         return reply
 
-    def toggle_breakpoint(self, address: int):
-        enabled = address not in self.breakpoints
-        self._client().breakpoint(address, enabled)
+    def registers(self):
+        return self._client().registers()
+
+    def set_register(self, name: str, value: int):
+        self._client().set_register(name, value)
+
+    def read_memory(self, address: int, size: int) -> bytes:
+        return self._client().read_memory(address, size)
+
+    def write_memory(self, address: int, data: bytes):
+        self._client().write_memory(address, data)
+
+    def set_breakpoint(self, address: int, enabled: bool) -> bool:
+        """Idempotently set or remove an execution breakpoint; return changed."""
+        client = self._client()
+        if not 0 <= address < 2**64:
+            raise ValueError("Invalid breakpoint address")
+        if (address in self.breakpoints) == enabled:
+            return False
+        client.breakpoint(address, enabled)
         if enabled:
             self.breakpoints.add(address)
         else:
             self.breakpoints.remove(address)
+        return True
+
+    def toggle_breakpoint(self, address: int):
+        self.set_breakpoint(address, address not in self.breakpoints)
 
     def read_window(self, address: int, size: int) -> bytes:
         # Avoid all-or-nothing reads across an unmapped page boundary.
@@ -248,12 +269,15 @@ class DebugSession:
         self._module_revision += 1
         try:
             modules = loaded_modules(client)
+            available = True
             message = f"{len(modules)} loaded images" if modules else "No images reported by Sogen"
         except RspError as exc:
             modules = []
+            available = False
             message = str(exc)
         self._module_state = {
             "revision": self._module_revision, "items": modules, "message": message,
+            "available": available,
         }
         return self._module_state
 

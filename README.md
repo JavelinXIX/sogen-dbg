@@ -4,22 +4,39 @@ A Linux-native Windows user-mode debugger powered by
 [Sogen](https://github.com/momo5502/sogen). A Qt 6 CPU workspace inspired by
 the practical layout and shortcuts used by x64dbg, with its own implementation.
 
-**Status:** v0.1.0 development MVP. The GDB RSP transport and Qt workflow
+**Status:** v0.1.0 development MVP. The GDB RSP transport, Qt workflow and headless CLI
 are tested against a simulated x86-64 target. Live Sogen compatibility
 has not yet been validated. Do not use this as a production malware sandbox.
 
 ## Install
 
-Requires Python 3.10+, a graphical Linux session, and a separately installed
-Sogen `analyzer` executable for launching targets. The frontend uses Sogen's
+Requires Python 3.10+ and a separately installed Sogen `analyzer` executable
+for launching targets. The GUI additionally requires a graphical Linux session
+and the `gui` extra. The frontend uses Sogen's
 native GDB remote server; the Python Sogen package by itself is not sufficient.
 
 ```sh
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[test]'
+python -m pip install -e '.[gui,test]'
 sogen-dbg
 ```
+
+### Headless CLI (AI agents / CI)
+
+```sh
+python -m pip install -e .
+sogen-dbg-cli --describe
+sogen-dbg-cli --connect 28960 \
+  --request '{"id":1,"op":"status"}' \
+  --request '{"id":2,"op":"step","timeout_ms":2000}' \
+  --request '{"id":3,"op":"context"}'
+```
+
+The CLI shares the debugger core, supports persistent JSON Lines over stdin and
+stdout, bounded run control, register/memory access, module/API queries and
+idempotent breakpoints. No Qt installation or display server is required.
+See [CLI protocol, examples and smoke tests](docs/cli.md).
 
 ### NixOS development
 
@@ -123,7 +140,7 @@ mapped guest memory (no access to the corresponding Linux host paths).
 ## Architecture
 
 ```text
-Qt CPU / breakpoints / log / modules + command bar
+Qt CPU / breakpoints / log / modules  |  CLI JSONL
             |
  single serialized worker for debugger requests
             |
@@ -145,12 +162,14 @@ metadata, hooks and actual emulator snapshots that standard RSP does not expose.
 ## Development and tests
 
 ```sh
+python -m pip install -e '.[gui,test]'
 QT_QPA_PLATFORM=offscreen python -m pytest -q
 ```
 
 Tests cover RSP framing, register XML, register/memory operations, breakpoint
 and step-over logic, executable path validation, qXfer module enumeration,
-PE imports/exports and the Qt connect/run and modules navigation workflows. The test target is simulated; it does not execute a Windows binary
+PE imports/exports, the Qt connect/run and modules navigation workflows, and
+headless CLI subprocess/timeout tests. The test target is simulated; it does not execute a Windows binary
 or any malware. On the live Sogen test plan, first use a small benign EXE to
 verify initial stop, registers, software breakpoint, single step, resume and
 pause, followed by invalid-memory reads and process exit.

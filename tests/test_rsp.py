@@ -7,9 +7,9 @@ from sogen_dbg.rsp import RspClient, RspError, decode_payload, frame, xml_regist
 
 class FakeRsp:
     """ACK-mode x64 RSP fixture; never executes native or guest programs."""
-    def __init__(self):
+    def __init__(self, port=0):
         self.listener = socket.socket()
-        self.listener.bind(("127.0.0.1", 0))
+        self.listener.bind(("127.0.0.1", port))
         self.listener.listen(1)
         self.port = self.listener.getsockname()[1]
         self.registers = [0] * 24
@@ -21,6 +21,7 @@ class FakeRsp:
         self.memory[0x1000:0x1007] = b"\xe8\x10\x00\x00\x00\x90\xc3"
         self.connection = None
         self.hold_continue = False
+        self.ignore_interrupt = False
         self.resumed = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -55,6 +56,10 @@ class FakeRsp:
                     if data == b"c" and self.hold_continue:
                         self.resumed.set()
                         if reader.read(1) != b"\x03":
+                            return
+                        if self.ignore_interrupt:
+                            # Simulate an unresponsive stub until the client closes.
+                            reader.read(1)
                             return
                         reply = "T02"
                     else:
