@@ -17,6 +17,16 @@ jobs:
   live-sogen:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-windows-gnu
+          - arch: x86
+            target: x86-windows-gnu
+    env:
+      SOGEN_TEST_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,9 +37,9 @@ jobs:
           python -m pip install -e '.[test]' ziglang==0.14.1
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends liburing2
-      - name: Build benign Windows x64 test binaries
+      - name: Build benign Windows ${{ matrix.arch }} test binaries
         run: |
-          python scripts/build_live_fixtures.py --cc 'python -m ziglang cc -target x86_64-windows-gnu' --output "$RUNNER_TEMP/fixtures"
+          python scripts/build_live_fixtures.py --arch '${{ matrix.arch }}' --cc 'python -m ziglang cc -target ${{ matrix.target }}' --output "$RUNNER_TEMP/fixtures"
           echo "SOGEN_FIXTURES=$RUNNER_TEMP/fixtures" >> "$GITHUB_ENV"
       - name: Download pinned upstream Linux analyzer
         id: upstream_engine
@@ -121,7 +131,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: live-sogen-fixtures-and-results
+          name: live-sogen-${{ matrix.arch }}-fixtures-and-results
           path: |
             ${{ runner.temp }}/fixtures/*.exe
             ${{ runner.temp }}/fixtures/*.dll

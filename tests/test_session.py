@@ -42,6 +42,43 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 guest_executable(root, path)
 
+    def test_step_over_preserves_existing_target_and_reports_early_stop(self):
+        server = FakeRsp()
+        session = DebugSession()
+        try:
+            session.attach(server.port)
+            session.set_breakpoint(0x1005, True)
+            session.run("over")
+            self.assertEqual(session.last_execution["target"], 0x1005)
+            self.assertTrue(session.last_execution["completed"])
+            self.assertEqual(server.breakpoints, {0x1005})
+            session.set_breakpoint(0x1005, False)
+            server.registers[16] = 0x1000
+            session.set_breakpoint(0x1002, True)
+            session.run("over")
+            self.assertFalse(session.last_execution["completed"])
+            self.assertEqual(server.breakpoints, {0x1002})
+        finally:
+            session.disconnect()
+            server.close()
+
+    def test_pause_before_execution_packet(self):
+        server = FakeRsp()
+        session = DebugSession()
+        try:
+            session.attach(server.port)
+            session.begin_execution()
+            self.assertTrue(session.pause())
+            self.assertEqual(session.run("over", prepared=True), "T05")
+            self.assertEqual(session.registers()["rip"], 0x1000)
+            self.assertTrue(session.last_execution["pause_requested"])
+            self.assertFalse(session.last_execution["completed"])
+            self.assertEqual(server.breakpoints, set())
+            self.assertFalse(session.pause())
+        finally:
+            session.disconnect()
+            server.close()
+
     def test_session(self):
         server = FakeRsp()
         session = DebugSession()

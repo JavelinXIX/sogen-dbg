@@ -7,6 +7,7 @@ import struct
 import xml.etree.ElementTree as ET
 
 from .rsp import RspClient, RspError
+from .arch import pe_architecture
 
 
 class PEError(ValueError):
@@ -87,7 +88,7 @@ def loaded_modules(client: RspClient) -> list[Module]:
 
 
 class PEImage:
-    """Parser of mapped PE32+ images, where RVA is directly relative to image base.
+    """Parser of mapped PE32/PE32+ images, where RVA is directly relative to image base.
 
     All reads are bounded to the declared image and a per-inspection budget.
     Pages are cached only for the duration of a stopped-target inspection.
@@ -114,16 +115,21 @@ class PEImage:
             raise PEError("Invalid mapped PE signature")
         machine = struct.unpack_from("<H", coff, 4)[0]
         opt_size = struct.unpack_from("<H", coff, 20)[0]
-        if machine != 0x8664 or not 112 <= opt_size <= 4096:
-            raise PEError("Expected a mapped AMD64 PE32+ image")
+        if not 96 <= opt_size <= 4096:
+            raise PEError("Invalid mapped PE optional header size")
         optional = self._raw(pe_offset + 24, opt_size)
-        if struct.unpack_from("<H", optional)[0] != 0x20b:
-            raise PEError("Expected PE32+ optional header")
+        try:
+            self.architecture = pe_architecture(machine, struct.unpack_from("<H", optional)[0])
+        except ValueError as exc:
+            raise PEError(str(exc)) from exc
+        self.directory_offset = 112 if self.architecture.bits == 64 else 96
+        if opt_size < self.directory_offset:
+            raise PEError("Truncated optional header")
         self.size = struct.unpack_from("<I", optional, 56)[0]
-        if not pe_offset + 24 + opt_size <= self.size <= 0x80000000 or base + self.size > 2**64:
+        if not pe_offset + 24 + opt_size <= self.size <= 0x80000000 or base + self.size > 1 << self.architecture.bits:
             raise PEError("Invalid SizeOfImage")
-        self.directory_count = min(struct.unpack_from("<I", optional, 108)[0],
-                                   (len(optional) - 112) // 8)
+        self.directory_count = min(struct.unpack_from("<I", optional, self.directory_offset - 4)[0],
+                                   (len(optional) - self.directory_offset) // 8)
         self.optional = optional
 
     def _bounds(self, rva: int, size: int):
@@ -176,7 +182,7 @@ class PEImage:
     def directory(self, index: int) -> tuple[int, int]:
         if index >= self.directory_count:
             return 0, 0
-        rva, size = struct.unpack_from("<II", self.optional, 112 + index * 8)
+        rva, size = struct.unpack_from("<II", self.optional, self.directory_offset + index * 8)
         if not rva or not size:
             return 0, 0
         self._bounds(rva, size)
@@ -233,13 +239,15 @@ class PEImage:
             for slot in range(self.MAX_SYMBOLS):
                 if len(imports) >= self.MAX_SYMBOLS:
                     raise PEError("Import count exceeds the supported limit")
-                iat_rva = iat + slot * 8
-                value = struct.unpack("<Q", self.read(iat_rva, 8))[0]
-                original = struct.unpack("<Q", self.read((lookup or iat) + slot * 8, 8))[0]
+                width = self.architecture.pointer_size
+                iat_rva = iat + slot * width
+                value = int.from_bytes(self.read(iat_rva, width), "little")
+                original = int.from_bytes(self.read((lookup or iat) + slot * width, width), "little")
                 if not original:
                     break
                 ordinal = None
-                if original & (1 << 63):
+                ordinal_bit = 1 << (self.architecture.bits - 1)
+                if original & ordinal_bit and (lookup or (original & ~(ordinal_bit | 0xffff)) == 0):
                     ordinal = original & 0xffff
                     name = f"#{ordinal}"
                 elif original < self.size and original:
@@ -250,8 +258,8 @@ class PEImage:
                     raise PEError("Invalid import name RVA")
                 # Preserve the exact IAT value, but only offer a navigation
                 # target when it is not an unresolved RVA/ordinal thunk.
-                known_bound = (value != original if lookup else original >= self.size)
-                target = value if known_bound and self.size <= value < 1 << 63 else None
+                known_bound = (value != original if lookup else original >= self.size and ordinal is None)
+                target = value if known_bound and self.size <= value < 1 << (63 if width == 8 else 32) else None
                 imports.append(Import(dll, name, ordinal, self.base + iat_rva, value, target))
             else:
                 raise PEError("Unterminated import thunk table")

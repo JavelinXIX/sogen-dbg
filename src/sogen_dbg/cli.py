@@ -117,6 +117,10 @@ OPERATIONS = {
     "run": ((), ("timeout_ms",), "Continue until a stop; interrupt on deadline."),
     "step": ((), ("timeout_ms",), "Execute one instruction; interrupt on deadline."),
     "step_over": ((), ("timeout_ms",), "Step over call or execute one instruction; interrupt on deadline."),
+    "step_out": ((), ("timeout_ms",), "Run to the caller using AMD64 PE unwind metadata."),
+    "run_async": ((), ("mode", "timeout_ms"), "Start run/step/step_over/step_out without blocking; use pause or wait."),
+    "pause": ((), (), "Interrupt an asynchronous execution and return its confirmed stop."),
+    "wait": ((), ("timeout_ms",), "Wait for an asynchronous execution; running=true if still pending."),
     "quit": ((), (), "Close the CLI session."),
 }
 
@@ -137,8 +141,10 @@ def describe():
     }
 
 
-def timed_run(session: DebugSession, mode: str, timeout_ms: int):
+def timed_run(session: DebugSession, mode: str, timeout_ms: int, *, prepared=False):
     """Keep all-stop execution bounded. Only the interrupt/close crosses threads."""
+    if not prepared:
+        session.begin_execution()
     done = threading.Event()
     timed_out = threading.Event()
     aborted = threading.Event()
@@ -167,7 +173,7 @@ def timed_run(session: DebugSession, mode: str, timeout_ms: int):
     worker.start()
     try:
         try:
-            reply = session.run(mode)
+            reply = session.run(mode, prepared=True)
         finally:
             done.set()
             worker.join()
@@ -187,17 +193,115 @@ class DebugCommands:
     def __init__(self, session: DebugSession):
         self.session = session
         self.quitting = False
+        self._job = None
 
-    def status(self):
+    def _status_stopped(self):
         s = self.session
         connected = s.client is not None
+        arch = s.architecture
+        ip = hx(s.registers().get(arch.ip)) if connected and not s.exited else None
         return {"connected": connected, "exited": s.exited, "stop_reason": s.stop_reason or None,
-                "rip": hx(s.registers().get("rip")) if connected and not s.exited else None,
+                "running": False, "architecture": arch.name if connected else None,
+                "bits": arch.bits if connected else None, "ip": ip,
+                "rip": ip if arch.bits == 64 else None, "eip": ip if arch.bits == 32 else None,
                 "breakpoints": [hx(x) for x in sorted(s.breakpoints)]}
 
+    def status(self):
+        if self._job is not None:
+            if self._job["done"].is_set() and self._job["result"] is not None:
+                return self._job["result"]
+            return {**self._job["initial"], "running": not self._job["done"].is_set(),
+                    "ip": None, "rip": None, "eip": None, "stop_reason": None, "pending_result": True}
+        return self._status_stopped()
+
     def require_stopped(self):
+        if self._job is not None:
+            raise RspError("An asynchronous execution result is pending; call wait or pause")
         if not self.session.client or self.session.exited:
             raise RspError("No stopped target")
+
+    def _execute_run(self, mode, timeout, *, prepared=False):
+        s = self.session
+        # Acknowledge initial library stop before resume.
+        try:
+            s.modules()
+        except Exception:
+            if prepared:
+                s.end_execution()
+            raise
+        _, timed_out = timed_run(s, mode, timeout, prepared=prepared)
+        if not s.exited:
+            s.modules()
+        detail = s.last_execution or {}
+        return {**self._status_stopped(), "timed_out": timed_out,
+                "execution": {**detail, "target": hx(detail.get("target"))}}
+
+    def _start_async(self, mode, timeout):
+        initial = self._status_stopped()
+        self.session.begin_execution()
+        job = {"initial": initial, "done": threading.Event(), "result": None,
+               "error": None, "thread": None}
+        self._job = job
+
+        def worker():
+            try:
+                job["result"] = self._execute_run(mode, timeout, prepared=True)
+            except Exception as exc:
+                job["error"] = exc
+            finally:
+                job["done"].set()
+
+        job["thread"] = threading.Thread(target=worker, name="sogen-cli-run", daemon=True)
+        try:
+            job["thread"].start()
+        except Exception:
+            self.session.end_execution()
+            self._job = None
+            raise
+        return {**initial, "running": True, "ip": None, "rip": None, "eip": None, "stop_reason": None,
+                "pending_result": True}
+
+    def _wait(self, timeout):
+        if self._job is None:
+            return {**self._status_stopped(), "pending_result": False}
+        job = self._job
+        if not job["done"].wait(timeout / 1000):
+            return self.status()
+        job["thread"].join()
+        self._job = None
+        if job["error"] is not None:
+            exc = job["error"]
+            if isinstance(exc, (RspError, OSError, ValueError)):
+                raise exc
+            raise RspError(str(exc))
+        return job["result"]
+
+    def _pause(self):
+        if self._job is None:
+            return {**self._status_stopped(), "pause_requested": False}
+        requested = self.session.pause()
+        result = self._wait(5000)
+        if self._job is not None:
+            self.close()
+            raise ExecutionTimeout("No confirmed stop after Pause; session closed")
+        return {**result, "pause_requested": requested}
+
+    def close(self):
+        """Stop/join the worker before session teardown (also on EOF)."""
+        job = self._job
+        if job is None:
+            return
+        try:
+            self.session.pause()
+        except OSError:
+            pass
+        if not job["done"].wait(2):
+            client = self.session.client
+            if client:
+                client.close()
+            job["done"].wait(10)
+        job["thread"].join()
+        self._job = None
 
     def select_module(self, identifier):
         state = self.session.modules()
@@ -234,8 +338,15 @@ class DebugCommands:
         if op == "status":
             return self.status()
         if op == "quit":
+            self.close()
             self.quitting = True
             return {"closed": True}
+
+        if op == "wait":
+            return self._wait(integer(request.get("timeout_ms", DEFAULT_TIMEOUT_MS),
+                                      minimum=0, maximum=600_000, label="timeout_ms"))
+        if op == "pause":
+            return self._pause()
 
         self.require_stopped()
         s = self.session
@@ -265,19 +376,20 @@ class DebugCommands:
             s.write_memory(address, data)
             return {"address": hx(address), "size": len(data)}
         if op == "disassemble":
-            address = addr(request["address"]) if "address" in request else s.registers()["rip"]
+            address = addr(request["address"]) if "address" in request else s.registers()[s.architecture.ip]
             size = integer(request.get("size", 192), minimum=1, maximum=4096, label="size")
             data = s.read_window(address, size)
             return {"address": hx(address), "requested_size": size, "read_size": len(data),
-                    "instructions": instructions_json(disassemble(data, address))}
+                    "instructions": instructions_json(disassemble(data, address, s.architecture))}
         if op == "context":
             code_address = addr(request["code_address"]) if "code_address" in request else None
             dump_address = addr(request["dump_address"]) if "dump_address" in request else None
             data = s.inspect(code_address, dump_address)
-            return {"registers": registers_json(data["registers"]),
+            return {"architecture": s.architecture.name, "bits": s.architecture.bits,
+                    "registers": registers_json(data["registers"]),
                     "instructions": instructions_json(data["code"]),
                     "dump_address": hx(data["dump_address"]), "dump": data["dump"].hex(),
-                    "stack_address": hx(data["registers"].get("rsp")), "stack": data["stack"].hex(),
+                    "stack_address": hx(data["registers"].get(s.architecture.sp)), "stack": data["stack"].hex(),
                     "breakpoints": [hx(x) for x in data["breakpoints"]],
                     "modules": modules_json(data["module_state"]),
                     "stop_reason": data["stop_reason"], "errors": data["errors"]}
@@ -295,17 +407,16 @@ class DebugCommands:
             enabled = op == "breakpoint_add"
             changed = s.set_breakpoint(address, enabled)
             return {"address": hx(address), "enabled": enabled, "changed": changed}
-        if op in ("run", "step", "step_over"):
+        if op in ("run", "step", "step_over", "step_out", "run_async"):
             timeout = integer(request.get("timeout_ms", DEFAULT_TIMEOUT_MS), minimum=1,
                               maximum=600_000, label="timeout_ms")
-            # Fetch initial and newly loaded libraries to acknowledge Sogen's
-            # library-stop event before the next resume.
-            s.modules()
-            _, timed_out = timed_run(s, {"run": "continue", "step": "step",
-                                         "step_over": "over"}[op], timeout)
-            if not s.exited:
-                s.modules()
-            return {**self.status(), "timed_out": timed_out}
+            modes = {"run": "continue", "step": "step", "step_over": "over", "step_out": "out"}
+            if op == "run_async":
+                mode = string(request.get("mode", "run"), "mode")
+                if mode not in modes:
+                    raise RequestError("mode must be run, step, step_over or step_out")
+                return self._start_async(modes[mode], timeout)
+            return self._execute_run(modes[op], timeout)
         raise AssertionError("Unimplemented operation")
 
 
@@ -363,7 +474,7 @@ def main(argv=None):
     parser.add_argument("--connect", type=int, metavar="PORT", help="Attach to a local Sogen RSP listener")
     parser.add_argument("--analyzer", default="analyzer", help="Sogen analyzer executable for launch")
     parser.add_argument("--root", type=Path, help="Disposable Sogen emulation root")
-    parser.add_argument("--exe", type=Path, help="x64 EXE already inside root/filesys/c")
+    parser.add_argument("--exe", type=Path, help="x86/x64 EXE already inside root/filesys/c")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--request", action="append", help="JSON request; repeat for one persistent session")
     source.add_argument("--script", type=Path, help="JSONL script file (default: read requests from stdin)")
@@ -379,6 +490,7 @@ def main(argv=None):
         parser.error("Specify --connect PORT or both --root and --exe")
     session = DebugSession(lambda data: sys.stderr.write(data.decode("utf-8", errors="replace")))
     script = None
+    commands = DebugCommands(session)
     try:
         if args.script:
             script = args.script.open("r", encoding="utf-8")
@@ -388,13 +500,14 @@ def main(argv=None):
         else:
             print("Launch only in a disposable, network-isolated analysis VM.", file=sys.stderr)
             session.launch(args.analyzer, args.root, args.exe)
-        return run_jsonl(DebugCommands(session), lines, sys.stdout, fail_fast=args.fail_fast)
+        return run_jsonl(commands, lines, sys.stdout, fail_fast=args.fail_fast)
     except KeyboardInterrupt:
         return 130
     except (RspError, OSError, ValueError) as exc:
         emit(sys.stdout, response(None, error=exc, code="startup_error"))
         return 2
     finally:
+        commands.close()
         if script is not None:
             script.close()
         session.disconnect()

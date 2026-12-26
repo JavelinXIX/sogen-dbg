@@ -6,10 +6,15 @@ import re
 import socket
 import threading
 import xml.etree.ElementTree as ET
+from .arch import AMD64, X86
 
 
 class RspError(RuntimeError):
     pass
+
+
+class ResumeCancelled(RspError):
+    """A pause was requested before the resume packet was sent."""
 
 
 def frame(payload: bytes) -> bytes:
@@ -45,12 +50,7 @@ class Register:
     offset: int
 
 
-AMD64_NAMES = (
-    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
-    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip",
-    "eflags", "cs", "ss", "ds", "es", "fs", "gs",
-)
-
+AMD64_NAMES = AMD64.registers
 
 def amd64_registers() -> list[Register]:
     regs = []
@@ -107,11 +107,20 @@ def xml_registers(read_xml) -> list[Register]:
                 offset += size
 
     visit("target.xml")
-    if architecture and ("x86-64" not in architecture and "amd64" not in architecture):
-        raise RspError(f"Only x86-64 targets supported, got {architecture}")
-    if not any(r.name == "rip" and r.size == 8 for r in regs):
-        raise RspError("Remote does not expose a 64-bit RIP register")
+    actual = register_architecture(regs)
+    if architecture and architecture not in (
+            ("i386",) if actual == X86 else ("i386:x86-64", "amd64", "x86-64")):
+        raise RspError(f"Unsupported or inconsistent target architecture: {architecture}")
     return regs
+
+
+def register_architecture(regs):
+    widths = {reg.name: reg.size for reg in regs}
+    matches = [arch for arch in (AMD64, X86)
+               if widths.get(arch.ip) == widths.get(arch.sp) == arch.pointer_size]
+    if len(matches) != 1:
+        raise RspError("Remote does not expose a supported x86/x64 IP and SP layout")
+    return matches[0]
 
 
 class RspClient:
@@ -121,10 +130,12 @@ class RspClient:
         self.console = console or (lambda _data: None)
         self.buffer = bytearray()
         self.regs = amd64_registers()
+        self.architecture = AMD64
         self.packet_size = 1024
         self.features: set[str] = set()
         self._send_lock = threading.Lock()
         self._running = False
+        self._interrupt_sent = False
 
     @classmethod
     def connect(cls, port: int, console=None) -> RspClient:
@@ -175,20 +186,23 @@ class RspClient:
             self._send(b"+")
             return decode_payload(payload)
 
-    def request(self, command: str, *, resume: bool = False) -> str:
+    def request(self, command: str, *, resume: bool = False, cancel=None) -> str:
         try:
-            return self.request_bytes(command, resume=resume).decode("ascii")
+            return self.request_bytes(command, resume=resume, cancel=cancel).decode("ascii")
         except UnicodeError as exc:
             raise RspError(str(exc)) from exc
 
-    def request_bytes(self, command: str, *, resume: bool = False) -> bytes:
+    def request_bytes(self, command: str, *, resume: bool = False, cancel=None) -> bytes:
         data = frame(command.encode("ascii"))
         self.sock.settimeout(None if resume else 5)
         try:
             for _ in range(3):
                 with self._send_lock:
+                    if resume and cancel is not None and cancel.is_set():
+                        raise ResumeCancelled("Pause before resume")
                     self.sock.sendall(data)
                     self._running = resume
+                    self._interrupt_sent = False
                 while (ack := self._byte()) not in (43, 45):
                     # A reply without ACK is not valid in the negotiated ACK mode.
                     if ack == 36:
@@ -215,7 +229,9 @@ class RspClient:
         with self._send_lock:
             if not self._running:
                 return False
-            self.sock.sendall(b"\x03")
+            if not self._interrupt_sent:
+                self.sock.sendall(b"\x03")
+                self._interrupt_sent = True
             return True
 
     def negotiate(self):
@@ -226,6 +242,7 @@ class RspClient:
                 self.packet_size = max(64, min(int(item.split("=")[1], 16), 65536))
         if "qXfer:features:read+" in self.features:
             self.regs = xml_registers(self.read_xml)
+            self.architecture = register_architecture(self.regs)
 
     def read_xml(self, name: str) -> bytes:
         return self.read_xfer("features", name)
@@ -261,8 +278,8 @@ class RspClient:
                 int.from_bytes(bytes.fromhex(text), "little")
                 if len(text) == reg.size * 2 and "x" not in text else None
             )
-        if values.get("rip") is None:
-            raise RspError("RIP unavailable; expected x86-64 register layout")
+        if values.get(self.architecture.ip) is None or values.get(self.architecture.sp) is None:
+            raise RspError(f"IP/SP unavailable; expected {self.architecture.name} register layout")
         return values
 
     def set_register(self, name: str, value: int):
@@ -285,7 +302,7 @@ class RspClient:
             raise RspError(f"Remote operation failed or unsupported: {reply!r}")
 
     def read_memory(self, address: int, size: int) -> bytes:
-        if not 0 <= address < 2**64 or not 0 <= size <= 65536 or address + size > 2**64:
+        if not 0 <= address < (1 << self.architecture.bits) or not 0 <= size <= 65536 or address + size > (1 << self.architecture.bits):
             raise ValueError("Invalid memory read")
         data = bytearray()
         while len(data) < size:
@@ -297,7 +314,7 @@ class RspClient:
         return bytes(data)
 
     def write_memory(self, address: int, data: bytes):
-        if not 0 <= address < 2**64 or not 0 < len(data) <= 256 or address + len(data) > 2**64:
+        if not 0 <= address < (1 << self.architecture.bits) or not 0 < len(data) <= 256 or address + len(data) > (1 << self.architecture.bits):
             raise ValueError("Invalid memory write")
         if len(data) * 2 + 32 > self.packet_size:
             raise ValueError("Write exceeds remote packet size")

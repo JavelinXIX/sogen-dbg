@@ -11,6 +11,7 @@ COLORS = {
     "pause": "#e5c17b",
     "step": "#83bce9",
     "over": "#83bce9",
+    "out": "#83bce9",
     "breakpoint": "#ff5968",
     "ip": "#83bce9",
     "goto": "#a5cce8",
@@ -82,6 +83,11 @@ def debugger_icon(name: str) -> QIcon:
                 p.drawPath(path)
                 arrow_down(20, 14)
                 line(6, 20, 18, 20)
+            elif name == "out":
+                line(12, 20, 12, 5)
+                line(8, 9, 12, 5)
+                line(12, 5, 16, 9)
+                line(5, 20, 19, 20)
             elif name == "breakpoint":
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(color)
