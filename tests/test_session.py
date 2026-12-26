@@ -28,6 +28,13 @@ class SessionTests(unittest.TestCase):
             struct.pack_into("<H", header, 88, 0x20b)
             path.write_bytes(header)
             self.assertEqual(guest_executable(root, path), "c:/hello.exe")
+            (root / "api-set.bin").unlink()
+            with self.assertRaisesRegex(ValueError, "apisetschema.dll"):
+                guest_executable(root, path)
+            schema = root / "filesys/c/windows/system32/apisetschema.dll"
+            schema.parent.mkdir(parents=True)
+            schema.touch()
+            self.assertEqual(guest_executable(root, path), "c:/hello.exe")
             with self.assertRaises(ValueError):
                 guest_executable(root, root / "outside.exe")
             header[68:70] = b"\x4c\x01"

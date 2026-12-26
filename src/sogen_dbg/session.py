@@ -66,8 +66,11 @@ def guest_executable(root: Path, sample: Path) -> str:
         magic = struct.unpack_from("<H", header, 24)[0]
         if machine != 0x8664 or magic != 0x20B or characteristics & 0x2000:
             raise ValueError("Initial release supports x86-64 EXEs only, not DLLs")
-    if not (root / "api-set.bin").is_file():
-        raise ValueError("Invalid emulation root: missing api-set.bin")
+    # Current Sogen loads the API-set map from the real system DLL.
+    # Older emulation roots stored a separate binary map.
+    schema = root / "filesys/c/windows/system32/apisetschema.dll"
+    if not schema.is_file() and not (root / "api-set.bin").is_file():
+        raise ValueError("Invalid emulation root: missing apisetschema.dll or legacy api-set.bin")
     return "c:/" + relative.as_posix()
 
 

@@ -85,7 +85,7 @@ def test_real_sogen_exe_dll_debugging():
     assert all(os.environ.get(v) for v in REQUIRED), f"Set all of {REQUIRED}"
     analyzer, root, fixture_dir = (Path(os.environ[v]).resolve() for v in REQUIRED)
     assert analyzer.is_file() and os.access(analyzer, os.X_OK), analyzer
-    assert (root / "api-set.bin").is_file(), root
+    assert (root / "filesys/c/windows/system32/apisetschema.dll").is_file(), root
     assert (root / "filesys/c").is_dir(), root
     assert all((fixture_dir / name).is_file() for name in (EXE, DLL)), fixture_dir
 

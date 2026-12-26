@@ -179,8 +179,8 @@ calls it with `0x1234`, stores `0x123b`, and exits with status zero.
 It does not access the network, files, registry or subprocesses.
 
 On Linux, install a MinGW-w64 x64 compiler (or use the Zig alternative) and
-prepare a **disposable, network-isolated Sogen root** containing `api-set.bin`
-and `filesys/c`. The test stages its own fixture binaries into a temporary
+prepare a **disposable, network-isolated Sogen root** containing `filesys/c/windows/system32/apisetschema.dll`
+(the current Sogen format). The test stages its own fixture binaries into a temporary
 guest directory.
 
 ```sh

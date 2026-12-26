@@ -61,7 +61,7 @@ jobs:
           else
             echo "analyzer=false" >> "$GITHUB_OUTPUT"
           fi
-          if test -f "$RUNNER_TEMP/sogen-root/api-set.bin"; then
+          if test -f "$RUNNER_TEMP/sogen-root/filesys/c/windows/system32/apisetschema.dll"; then
             echo "root=true" >> "$GITHUB_OUTPUT"
           else
             echo "root=false" >> "$GITHUB_OUTPUT"
@@ -104,7 +104,7 @@ jobs:
           set -euo pipefail
           real_analyzer="$RUNNER_TEMP/sogen/analyzer"
           test -x "$real_analyzer"
-          test -f "$SOGEN_ROOT/api-set.bin"
+          test -f "$SOGEN_ROOT/filesys/c/windows/system32/apisetschema.dll"
           test -d "$SOGEN_ROOT/filesys/c"
           # Forward all CLI launch arguments to the real engine, retaining
           # its diagnostics even though the normal frontend suppresses them.
