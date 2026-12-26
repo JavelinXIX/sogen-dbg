@@ -109,7 +109,7 @@ mapped guest memory (no access to the corresponding Linux host paths).
   exports and aliases are included.
 - Imports: DLL and API name/ordinal, IAT slot address and current IAT value.
   EXEs default to the Imports tab; DLLs default to Exports.
-- Filter by name, DLL or address. Double-click a direct export or a resolved
+- Right-click a direct export or a resolved import and choose **Set breakpoint** or **Remove breakpoint**. The operation targets the runtime code address, not the IAT slot. Red markers are synchronized with the CPU view and Breakpoints tab; forwarded and unresolved APIs have disabled actions.\n  ![API breakpoint context menu](docs/api-breakpoint-menu.png)\n- Filter by name, DLL or address. Double-click a direct export or a resolved
   import to follow its address in the CPU disassembly. Forwarders and
   unresolved import slots do not have a direct code address.
 - Uses the Windows Sogen GDB server's `qXfer:libraries:read` and optional

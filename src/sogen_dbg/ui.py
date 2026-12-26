@@ -245,6 +245,10 @@ class MainWindow(QMainWindow):
             lambda row, _column: self.follow_api(self.exports_table, row))
         self.imports_table.cellDoubleClicked.connect(
             lambda row, _column: self.follow_api(self.imports_table, row))
+        for api_table in (self.exports_table, self.imports_table):
+            api_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            api_table.customContextMenuRequested.connect(
+                lambda position, widget=api_table: self.api_context_menu(widget, position))
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -617,8 +621,48 @@ class MainWindow(QMainWindow):
             fill(widget, [cells for cells, _ in visible])
             for row, (_, target) in enumerate(visible):
                 widget.item(row, 0).setData(Qt.ItemDataRole.UserRole, target)
-                if target is not None:
-                    widget.item(row, 0).setToolTip("Double-click to follow in disassembly")
+        self.render_api_breakpoints(self.snapshot["breakpoints"] if self.snapshot else [])
+
+    def api_context_menu(self, widget, position):
+        if not self.connected or self.busy or self.session.exited:
+            return
+        clicked = widget.itemAt(position)
+        if clicked is None:
+            return
+        row = clicked.row()
+        widget.selectRow(row)
+        target = widget.item(row, 0).data(Qt.ItemDataRole.UserRole)
+        active = target is not None and self.snapshot is not None and target in self.snapshot["breakpoints"]
+        menu = QMenu(widget)
+        toggle = menu.addAction(self.breakpoint_icons[True],
+                                "Remove breakpoint" if active else "Set breakpoint")
+        follow = menu.addAction(debugger_icon("ip"), "Follow in disassembly")
+        if target is None:
+            toggle.setEnabled(False)
+            follow.setEnabled(False)
+            menu.addSeparator()
+            reason = menu.addAction("Forwarded or unresolved API")
+            reason.setEnabled(False)
+        else:
+            toggle.triggered.connect(lambda: self.toggle_bp(target))
+            follow.triggered.connect(lambda: self.follow_api(widget, row))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(widget.viewport().mapToGlobal(position))
+
+    def render_api_breakpoints(self, addresses):
+        active = set(addresses)
+        for widget, name_column in ((self.exports_table, 0), (self.imports_table, 1)):
+            for row in range(widget.rowCount()):
+                target = widget.item(row, 0).data(Qt.ItemDataRole.UserRole)
+                name = widget.item(row, name_column)
+                enabled = target is not None and target in active
+                name.setIcon(self.breakpoint_icons[True] if enabled else QIcon())
+                name.setForeground(QColor("#ff8a96" if enabled else "#d9e2ec"))
+                if target is None:
+                    name.setToolTip("Forwarded or unresolved API: no direct code address.")
+                else:
+                    verb = "remove" if enabled else "set"
+                    name.setToolTip(f"Right-click to {verb} breakpoint; double-click to follow.")
 
     def follow_api(self, widget, row):
         if not self.connected or self.busy or self.session.exited:
@@ -645,6 +689,7 @@ class MainWindow(QMainWindow):
                            "Breakpoint enabled" if enabled else "Breakpoint not set")
             address.setForeground(QColor("#ff8a96" if enabled else "#d9e2ec"))
         fill(self.bps, [(f"{address:016X}", "Execution") for address in sorted(breakpoints)])
+        self.render_api_breakpoints(breakpoints)
 
     def on_disasm_click(self, row, column):
         if column != BP_COLUMN or not self.actions["bp"].isEnabled():

@@ -4,8 +4,9 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMenu
 from sogen_dbg.ui import ADDRESS_COLUMN, BP_COLUMN, MainWindow, STYLE
 from test_rsp import FakeRsp
 from test_modules import FakeModulesRsp, DLL_BASE
@@ -148,6 +149,26 @@ class UiTests(unittest.TestCase):
                              pos=window.module_table.visualItemRect(item).center())
             wait()
 
+        def api_menu(widget, row, column=0):
+            item = widget.item(row, column)
+            pos = widget.visualItemRect(item).center()
+            # Send the actual Qt viewport context-menu event from a right-click.
+            event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, pos,
+                                      widget.viewport().mapToGlobal(pos))
+            QApplication.sendEvent(widget.viewport(), event)
+            app.processEvents()
+            menu = app.activePopupWidget()
+            self.assertIsInstance(menu, QMenu)
+            self.assertEqual(widget.currentRow(), row)
+            return menu
+
+        def choose(menu, label):
+            action = next(a for a in menu.actions() if a.text() == label)
+            self.assertTrue(action.isEnabled())
+            QTest.mouseClick(menu, Qt.MouseButton.LeftButton,
+                             pos=menu.actionGeometry(action).center())
+            wait()
+
         try:
             window.connect_port(server.port)
             wait()
@@ -158,14 +179,43 @@ class UiTests(unittest.TestCase):
             self.assertEqual(window.api_tabs.currentIndex(), 1)
             self.assertEqual(window.imports_table.rowCount(), 2)
             self.assertEqual(window.imports_table.item(0, 1).text(), "ExampleApi")
+            # Set an execution BP on the resolved import, not its IAT address.
+            target = DLL_BASE + 0x2000
+            choose(api_menu(window.imports_table, 0, 1), "Set breakpoint")
+            self.assertEqual(server.breakpoints, {target})
+            self.assertEqual(window.bps.item(0, 0).text(), f"{target:016X}")
+            self.assertFalse(window.imports_table.item(0, 1).icon().isNull())
             select_module(1)
             self.assertEqual(window.api_tabs.currentIndex(), 0)
             self.assertEqual(window.exports_table.rowCount(), 5)
+            alias = next(i for i in range(window.exports_table.rowCount())
+                         if window.exports_table.item(i, 0).text() == "AliasApi")
+            self.assertFalse(window.exports_table.item(alias, 0).icon().isNull())
+            # Two exports of one address share the same BP.
+            forwarded = next(i for i in range(window.exports_table.rowCount())
+                             if window.exports_table.item(i, 0).text() == "ForwardedApi")
+            menu = api_menu(window.exports_table, forwarded)
+            self.assertFalse(menu.actions()[0].isEnabled())
+            menu.close()
+            app.processEvents()
             window.api_filter.setText("ExampleApi")
             self.assertEqual(window.exports_table.rowCount(), 1)
+            choose(api_menu(window.exports_table, 0, 2), "Remove breakpoint")
+            self.assertEqual(server.breakpoints, set())
+            self.assertEqual(window.bps.rowCount(), 0)
+            self.assertTrue(window.exports_table.item(0, 0).icon().isNull())
             window.api_filter.clear()
             if screenshot := os.getenv("SOGEN_DBG_MODULE_SCREENSHOT"):
                 self.assertTrue(window.grab().save(screenshot))
+            # Set from the exports menu too, and retain the red marker on alias rows.
+            row = next(i for i in range(window.exports_table.rowCount())
+                       if window.exports_table.item(i, 0).text() == "ExampleApi")
+            menu = api_menu(window.exports_table, row)
+            if screenshot := os.getenv("SOGEN_DBG_API_MENU_SCREENSHOT"):
+                self.assertTrue(menu.grab().save(screenshot))
+            choose(menu, "Set breakpoint")
+            self.assertEqual(server.breakpoints, {target})
+            self.assertFalse(window.exports_table.item(alias, 0).icon().isNull())
             window.api_filter.setText("ExampleApi")
             item = window.exports_table.item(0, 0)
             # A real double-click is the navigation action.
@@ -175,6 +225,10 @@ class UiTests(unittest.TestCase):
             wait()
             self.assertEqual(window.tabs.currentIndex(), 0)
             self.assertEqual(window.code_address, DLL_BASE + 0x2000)
+            self.assertTrue(window.disasm.item(0, BP_COLUMN).data(Qt.ItemDataRole.UserRole))
+            window.actions["bp"].trigger()
+            wait()
+            self.assertEqual(server.breakpoints, set())
             window.disconnect()
             wait()
             self.assertEqual(window.module_table.rowCount(), 0)
