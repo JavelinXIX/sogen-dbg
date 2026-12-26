@@ -8,6 +8,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from sogen_dbg.ui import ADDRESS_COLUMN, BP_COLUMN, MainWindow, STYLE
 from test_rsp import FakeRsp
+from test_modules import FakeModulesRsp, DLL_BASE
 
 
 class UiTests(unittest.TestCase):
@@ -33,7 +34,7 @@ class UiTests(unittest.TestCase):
                 self.assertFalse(action.icon().isNull(), key)
                 self.assertIn(action.shortcut().toString(), action.toolTip())
             self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())],
-                             ["CPU", "Log", "Breakpoints"])
+                             ["CPU", "Log", "Breakpoints", "Modules"])
             self.assertTrue(all(not window.tabs.tabIcon(i).isNull()
                                 for i in range(window.tabs.count())))
             window.view_actions[2].trigger()
@@ -118,6 +119,66 @@ class UiTests(unittest.TestCase):
             wait()
             self.assertFalse(window.connected)
             self.assertEqual(window.disasm.rowCount(), 0)
+        finally:
+            if window.session.client:
+                window.session.disconnect()
+            window.connected = False
+            window.close()
+            app.processEvents()
+            server.close()
+
+    def test_module_api_workspace(self):
+        app = QApplication.instance() or QApplication([])
+        app.setStyle("Fusion")
+        app.setStyleSheet(STYLE)
+        server = FakeModulesRsp()
+        window = MainWindow()
+        window.show()
+
+        def wait():
+            deadline = time.monotonic() + 10
+            while window.busy and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            self.assertFalse(window.busy)
+
+        def select_module(row):
+            item = window.module_table.item(row, 0)
+            QTest.mouseClick(window.module_table.viewport(), Qt.MouseButton.LeftButton,
+                             pos=window.module_table.visualItemRect(item).center())
+            wait()
+
+        try:
+            window.connect_port(server.port)
+            wait()
+            window.view_actions[window.modules_tab_index].trigger()
+            app.processEvents()
+            self.assertEqual(window.module_table.rowCount(), 3)
+            select_module(0)
+            self.assertEqual(window.api_tabs.currentIndex(), 1)
+            self.assertEqual(window.imports_table.rowCount(), 2)
+            self.assertEqual(window.imports_table.item(0, 1).text(), "ExampleApi")
+            select_module(1)
+            self.assertEqual(window.api_tabs.currentIndex(), 0)
+            self.assertEqual(window.exports_table.rowCount(), 5)
+            window.api_filter.setText("ExampleApi")
+            self.assertEqual(window.exports_table.rowCount(), 1)
+            window.api_filter.clear()
+            if screenshot := os.getenv("SOGEN_DBG_MODULE_SCREENSHOT"):
+                self.assertTrue(window.grab().save(screenshot))
+            window.api_filter.setText("ExampleApi")
+            item = window.exports_table.item(0, 0)
+            # A real double-click is the navigation action.
+            pos = window.exports_table.visualItemRect(item).center()
+            QTest.mouseClick(window.exports_table.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+            QTest.mouseDClick(window.exports_table.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+            wait()
+            self.assertEqual(window.tabs.currentIndex(), 0)
+            self.assertEqual(window.code_address, DLL_BASE + 0x2000)
+            window.disconnect()
+            wait()
+            self.assertEqual(window.module_table.rowCount(), 0)
+            self.assertEqual(window.exports_table.rowCount(), 0)
         finally:
             if window.session.client:
                 window.session.disconnect()

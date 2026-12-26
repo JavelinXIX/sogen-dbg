@@ -10,6 +10,7 @@ import time
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_GRP_CALL
 from .rsp import RspClient, RspError
+from .modules import Module, loaded_modules, inspect_module
 
 REGISTERS = [
     "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
@@ -78,6 +79,8 @@ class DebugSession:
         self.console = console or (lambda _data: None)
         self.stop_reason = ""
         self.exited = False
+        self._module_revision = 0
+        self._module_state = None
 
     def attach(self, port: int):
         if self.client:
@@ -134,6 +137,7 @@ class DebugSession:
         self.breakpoints.clear()
         self.stop_reason = ""
         self.exited = False
+        self._module_state = None
 
     def _client(self) -> RspClient:
         if not self.client or self.exited:
@@ -145,6 +149,9 @@ class DebugSession:
             raise RspError(f"Unexpected stop reply: {reply!r}")
         self.stop_reason = reply
         self.exited = reply[0] in "WX"
+        # Every stop can follow a module load or unload. Sogen also clears its
+        # library-stop flag when the client fetches the library list.
+        self._module_state = None
         return reply
 
     def toggle_breakpoint(self, address: int):
@@ -234,6 +241,27 @@ class DebugSession:
     def pause(self) -> bool:
         return bool(self.client and self.client.interrupt())
 
+    def modules(self, *, force=False):
+        if self._module_state is not None and not force:
+            return self._module_state
+        client = self._client()
+        self._module_revision += 1
+        try:
+            modules = loaded_modules(client)
+            message = f"{len(modules)} loaded images" if modules else "No images reported by Sogen"
+        except RspError as exc:
+            modules = []
+            message = str(exc)
+        self._module_state = {
+            "revision": self._module_revision, "items": modules, "message": message,
+        }
+        return self._module_state
+
+    def module_apis(self, module: Module):
+        if module not in self.modules()["items"]:
+            raise RspError("Module is no longer in the loaded image list")
+        return inspect_module(self._client(), module)
+
     def inspect(self, code_address: int | None = None, dump_address: int | None = None):
         regs = self._client().registers()
         rip = regs["rip"]
@@ -253,4 +281,5 @@ class DebugSession:
             "dump_address": dump, "dump": windows["dump"], "stack": windows["stack"],
             "breakpoints": sorted(self.breakpoints), "errors": errors,
             "stop_reason": self.stop_reason,
+            "module_state": self.modules(),
         }

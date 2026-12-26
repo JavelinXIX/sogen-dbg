@@ -35,6 +35,7 @@ class FakeRsp:
         try:
             conn, _ = self.listener.accept()
             self.connection = conn
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             with conn:
                 reader = conn.makefile("rb")
                 while True:
@@ -58,7 +59,14 @@ class FakeRsp:
                         reply = "T02"
                     else:
                         reply = self.reply(data.decode())
-                    conn.sendall(frame(reply.encode()))
+                    raw = reply.encode() if isinstance(reply, str) else reply
+                    encoded = bytearray()
+                    for byte in raw:
+                        if byte in b"$#}*":
+                            encoded.extend((125, byte ^ 32))
+                        else:
+                            encoded.append(byte)
+                    conn.sendall(frame(bytes(encoded)))
         except OSError:
             return
 

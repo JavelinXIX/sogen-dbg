@@ -61,7 +61,7 @@ has no authentication; never expose it on a public or shared network.
 Screenshot from the automated Qt test with a simulated GDB target. A gray dot marks an available breakpoint location; a red dot marks an active execution breakpoint.
 
 - Compact icon toolbar grouped by session, execution, stepping, breakpoints and navigation; hover for command names and shortcuts
-- CPU, Log and Breakpoints tabs with icons, accessible from the View menu as well
+- CPU, Log, Breakpoints and Modules tabs with icons, accessible from the View menu as well
 - Options → Show toolbar labels switches icons to icons with text
 - Disassembly, register state, hexdump and stack in one resizable workspace
 - Clickable breakpoint gutter on every disassembly row: gray dot to set, red dot to remove; synchronized with F2 and the breakpoint list
@@ -96,10 +96,34 @@ implementation switches to the current instruction after an execution stop;
 memory and register editing depend on the remote stub implementing the
 corresponding RSP operations.
 
+## Modules and APIs
+
+![Modules workspace with synthetic PE images](docs/modules-workspace.png)
+
+While paused, open **Modules** to see the main executable and DLL images
+reported by Sogen. The list refreshes on each execution stop and via Refresh.
+Click an image to inspect its ordinary PE imports and exports directly from
+mapped guest memory (no access to the corresponding Linux host paths).
+
+- Exports: name, ordinal, runtime address or forwarded target; ordinal-only
+  exports and aliases are included.
+- Imports: DLL and API name/ordinal, IAT slot address and current IAT value.
+  EXEs default to the Imports tab; DLLs default to Exports.
+- Filter by name, DLL or address. Double-click a direct export or a resolved
+  import to follow its address in the CPU disassembly. Forwarders and
+  unresolved import slots do not have a direct code address.
+- Uses the Windows Sogen GDB server's `qXfer:libraries:read` and optional
+  `qXfer:exec-file:read`. Sogen reports the segment at image base + 0x1000;
+  the frontend uses the corresponding mapped PE base. Older servers without
+  this feature show an explicit unsupported status rather than invented images.
+- The parser currently targets AMD64 PE32+ images, ordinary import tables
+  and export tables. Delay-loaded imports and dynamically resolved APIs
+  (e.g. runtime GetProcAddress calls) are not enumerated as imports.
+
 ## Architecture
 
 ```text
-Qt CPU / breakpoints / log + command bar
+Qt CPU / breakpoints / log / modules + command bar
             |
  single serialized worker for debugger requests
             |
@@ -125,8 +149,8 @@ QT_QPA_PLATFORM=offscreen python -m pytest -q
 ```
 
 Tests cover RSP framing, register XML, register/memory operations, breakpoint
-and step-over logic, executable path validation, and the Qt connect/run
-workflow. The test target is simulated; it does not execute a Windows binary
+and step-over logic, executable path validation, qXfer module enumeration,
+PE imports/exports and the Qt connect/run and modules navigation workflows. The test target is simulated; it does not execute a Windows binary
 or any malware. On the live Sogen test plan, first use a small benign EXE to
 verify initial stop, registers, software breakpoint, single step, resume and
 pause, followed by invalid-memory reads and process exit.
@@ -134,7 +158,7 @@ pause, followed by invalid-memory reads and process exit.
 ## Roadmap
 
 - Validate the native RSP backend against upstream Sogen versions.
-- Add DLL loader support (explicit export/arguments), Windows module and thread views,
+- Add DLL loader support (explicit export/arguments), Windows thread views,
   PEB/TEB, memory map, API and syscall trace using native Sogen capabilities.
 - Step out, run to selection, improved disassembly navigation and symbol names.
 - Snapshot and restore, reverse stepping by checkpoint/replay.

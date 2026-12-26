@@ -107,6 +107,7 @@ class RspClient:
         self.buffer = bytearray()
         self.regs = amd64_registers()
         self.packet_size = 1024
+        self.features: set[str] = set()
         self._send_lock = threading.Lock()
         self._running = False
 
@@ -115,6 +116,7 @@ class RspClient:
         # RSP has no authentication. Never accept a non-loopback address.
         client = cls(socket.create_connection(("127.0.0.1", port), timeout=5), console)
         try:
+            client.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             client.negotiate()
         except Exception:
             client.close()
@@ -159,6 +161,12 @@ class RspClient:
             return decode_payload(payload)
 
     def request(self, command: str, *, resume: bool = False) -> str:
+        try:
+            return self.request_bytes(command, resume=resume).decode("ascii")
+        except UnicodeError as exc:
+            raise RspError(str(exc)) from exc
+
+    def request_bytes(self, command: str, *, resume: bool = False) -> bytes:
         data = frame(command.encode("ascii"))
         self.sock.settimeout(None if resume else 5)
         try:
@@ -181,7 +189,7 @@ class RspClient:
                         and re.fullmatch(b"[0-9A-Fa-f]+", packet[1:])):
                     self.console(bytes.fromhex(packet[1:].decode()))
                     continue
-                return packet.decode("ascii")
+                return packet
         except (OSError, UnicodeError) as exc:
             raise RspError(str(exc)) from exc
         finally:
@@ -197,23 +205,35 @@ class RspClient:
 
     def negotiate(self):
         supported = self.request("qSupported")
-        for item in supported.split(";"):
+        self.features = set(supported.split(";"))
+        for item in self.features:
             if item.startswith("PacketSize="):
                 self.packet_size = max(64, min(int(item.split("=")[1], 16), 65536))
-        if "qXfer:features:read+" in supported:
+        if "qXfer:features:read+" in self.features:
             self.regs = xml_registers(self.read_xml)
 
     def read_xml(self, name: str) -> bytes:
+        return self.read_xfer("features", name)
+
+    def read_xfer(self, object_name: str, annex: str = "") -> bytes:
+        """Read a chunked qXfer object without corrupting UTF-8 across chunks."""
+        if f"qXfer:{object_name}:read+" not in self.features:
+            raise RspError(f"Remote does not advertise qXfer:{object_name}:read")
         data = bytearray()
         while True:
-            reply = self.request(f"qXfer:features:read:{name}:{len(data):x},{min(0x800, self.packet_size // 2):x}")
-            if not reply or reply[0] not in "lm":
-                raise RspError(f"Cannot read target XML: {name}")
-            data.extend(reply[1:].encode("ascii"))
-            if reply[0] == "l":
+            length = min(0x800, self.packet_size // 2)
+            reply = self.request_bytes(
+                f"qXfer:{object_name}:read:{annex}:{len(data):x},{length:x}"
+            )
+            if reply[:1] not in (b"l", b"m"):
+                raise RspError(f"Cannot read remote {object_name}: {reply[:40]!r}")
+            data.extend(reply[1:])
+            if len(data) > 4 * 1024 * 1024:
+                raise RspError(f"Oversized remote {object_name}")
+            if reply[:1] == b"l":
                 return bytes(data)
-            if len(reply) == 1 or len(data) > 1024 * 1024:
-                raise RspError("Incomplete or oversized target XML")
+            if len(reply) == 1:
+                raise RspError(f"Incomplete remote {object_name}")
 
     def registers(self) -> dict[str, int | None]:
         reply = self.request("g")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from html import escape
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
@@ -193,6 +194,57 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(cpu, debugger_icon("cpu"), "CPU")
         self.tabs.addTab(self.logs, debugger_icon("log"), "Log")
         self.tabs.addTab(self.bps, debugger_icon("breakpoint"), "Breakpoints")
+        self.module_revision = None
+        self.module_data = []
+        self.selected_module = None
+        self.api_data = None
+        self.module_table = table(["Module", "Image base", "Type"])
+        self.module_table.setToolTip("Select a loaded image to inspect its APIs")
+        self.module_status = QLabel("Connect to Sogen to list loaded modules.")
+        self.module_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.module_status.setWordWrap(True)
+        self.module_refresh = QPushButton("Refresh")
+        self.module_refresh.setEnabled(False)
+        self.module_refresh.clicked.connect(self.refresh_modules)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(5, 5, 5, 5)
+        heading = QHBoxLayout()
+        heading.addWidget(QLabel("Loaded images"), 1)
+        heading.addWidget(self.module_refresh)
+        left_layout.addLayout(heading)
+        left_layout.addWidget(self.module_table, 1)
+        left_layout.addWidget(self.module_status)
+
+        self.exports_table = table(["API / symbol", "Ordinal", "Address", "Forwarded to"])
+        self.imports_table = table(["DLL", "API / symbol", "IAT address", "IAT value"])
+        self.api_tabs = QTabWidget()
+        self.api_tabs.addTab(self.exports_table, "Exports")
+        self.api_tabs.addTab(self.imports_table, "Imports")
+        self.api_filter = QLineEdit()
+        self.api_filter.setPlaceholderText("Filter APIs, DLLs or addresses…")
+        self.api_filter.textChanged.connect(self.filter_apis)
+        self.api_status = QLabel("Select a loaded image.")
+        self.api_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.api_status.setWordWrap(True)
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(5, 5, 5, 5)
+        right_layout.addWidget(self.api_status)
+        right_layout.addWidget(self.api_filter)
+        right_layout.addWidget(self.api_tabs, 1)
+        modules_page = QSplitter(Qt.Orientation.Horizontal)
+        modules_page.addWidget(left)
+        modules_page.addWidget(right)
+        modules_page.setSizes([430, 850])
+        self.modules_tab_index = self.tabs.addTab(
+            modules_page, debugger_icon("modules"), "Modules"
+        )
+        self.module_table.cellClicked.connect(self.on_module_clicked)
+        self.exports_table.cellDoubleClicked.connect(
+            lambda row, _column: self.follow_api(self.exports_table, row))
+        self.imports_table.cellDoubleClicked.connect(
+            lambda row, _column: self.follow_api(self.imports_table, row))
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -322,6 +374,8 @@ class MainWindow(QMainWindow):
         self.actions["disconnect"].setEnabled(self.connected and not self.busy)
         self.actions["pause"].setEnabled(self.running)
         self.command.setEnabled(ready)
+        self.module_refresh.setEnabled(ready)
+        self.module_table.setEnabled(ready)
         self.state_label.setText(
             "Running" if self.running else "Working…" if self.busy else
             "Exited" if self.connected and self.session.exited else
@@ -350,6 +404,11 @@ class MainWindow(QMainWindow):
         self.connected = self.session.client is not None
         if result and "registers" in result:
             self.render(result)
+        elif result and "module_state" in result:
+            self.render_modules(result["module_state"])
+        elif result and "module_apis" in result:
+            if self.selected_module == result["module_apis"]["module"]:
+                self.render_apis(result["module_apis"])
         elif result and "breakpoints" in result:
             # A breakpoint change only updates markers/list, preserving the CPU
             # selection and scroll position instead of jumping back to RIP.
@@ -358,7 +417,9 @@ class MainWindow(QMainWindow):
             self.snapshot = self.code_address = self.dump_address = None
             for widget in (self.disasm, self.regs, self.dump, self.stack, self.bps):
                 widget.setRowCount(0)
+            self.clear_modules("Connect to Sogen to list loaded modules.")
         elif self.session.exited:
+            self.clear_modules("Target exited.")
             self.statusBar().showMessage(f"Target exited: {self.session.stop_reason}")
             self.log(f"Target exited: {self.session.stop_reason}")
         self.update_actions()
@@ -458,9 +519,116 @@ class MainWindow(QMainWindow):
         fill(self.stack, [(f"{rsp+i:016X}", f"{int.from_bytes(stack[i:i+8], 'little'):016X}")
                           for i in range(0, len(stack)-7, 8)])
         self.render_breakpoints(data["breakpoints"])
+        self.render_modules(data["module_state"])
         self.statusBar().showMessage(f"Stopped {data['stop_reason']} · RIP {rip:016X}")
         for error in data["errors"]:
             self.log(error)
+
+    def clear_apis(self, message="Select a loaded image."):
+        self.api_data = None
+        self.api_status.setToolTip("")
+        self.api_filter.clear()
+        self.exports_table.setRowCount(0)
+        self.imports_table.setRowCount(0)
+        self.api_tabs.setTabText(0, "Exports")
+        self.api_tabs.setTabText(1, "Imports")
+        self.api_status.setText(message)
+
+    def clear_modules(self, message):
+        self.module_revision = None
+        self.module_data = []
+        self.selected_module = None
+        self.module_table.setRowCount(0)
+        self.module_status.setText(message)
+        self.clear_apis()
+
+    def render_modules(self, state):
+        if self.module_revision == state["revision"]:
+            return
+        self.module_revision = state["revision"]
+        self.module_data = state["items"]
+        self.selected_module = None
+        fill(self.module_table, [
+            (m.name, f"{m.base:016X}", "EXE" if m.executable else
+             "DLL" if m.name.lower().endswith(".dll") else "Image")
+            for m in self.module_data
+        ])
+        for row, module in enumerate(self.module_data):
+            self.module_table.item(row, 0).setToolTip(f"<qt>{escape(module.path)}</qt>")
+        self.module_table.clearSelection()
+        self.module_status.setText(state["message"])
+        self.clear_apis()
+
+    def refresh_modules(self):
+        if self.connected and not self.busy and not self.session.exited:
+            self.submit(lambda: {"module_state": self.session.modules(force=True)})
+
+    def on_module_clicked(self, row, _column):
+        if not self.connected or self.busy or self.session.exited:
+            return
+        if not 0 <= row < len(self.module_data):
+            return
+        module = self.module_data[row]
+        self.selected_module = module
+        self.clear_apis(f"Reading {module.name}…")
+        # The report is generated from live guest memory, not the Linux host
+        # filesystem or a static export database.
+        def work():
+            try:
+                return {"module_apis": self.session.module_apis(module)}
+            except Exception as exc:
+                return {"module_apis": {"module": module, "exports": [], "imports": [],
+                                        "errors": {"image": str(exc)}}}
+        self.submit(work)
+
+    def render_apis(self, data):
+        self.api_data = data
+        m = data["module"]
+        errors = data["errors"]
+        self.api_status.setText(
+            f"{m.name}  ·  {m.base:016X}  ·  "
+            f"{len(data['exports'])} exports  /  {len(data['imports'])} imports"
+            + ("  |  " + "; ".join(f"{key}: {value}" for key, value in errors.items())
+               if errors else "")
+        )
+        self.api_status.setToolTip(f"<qt>{escape(m.path)}</qt>")
+        self.api_tabs.setTabText(0, f"Exports ({len(data['exports'])})")
+        self.api_tabs.setTabText(1, f"Imports ({len(data['imports'])})")
+        self.api_tabs.setCurrentIndex(1 if m.executable or
+                                      (not data["exports"] and data["imports"]) else 0)
+        self.filter_apis(self.api_filter.text())
+
+    def filter_apis(self, text):
+        if not self.api_data:
+            return
+        keyword = text.strip().casefold()
+        exports = [
+            ((e.name, e.ordinal, f"{e.address:016X}" if e.address is not None else "—",
+              e.forwarder or ""), e.address)
+            for e in self.api_data["exports"]
+        ]
+        imports = [
+            ((i.dll, i.name, f"{i.iat_address:016X}", f"{i.iat_value:016X}"), i.target)
+            for i in self.api_data["imports"]
+        ]
+        for widget, rows in ((self.exports_table, exports), (self.imports_table, imports)):
+            visible = [(cells, target) for cells, target in rows
+                       if not keyword or keyword in " ".join(map(str, cells)).casefold()]
+            fill(widget, [cells for cells, _ in visible])
+            for row, (_, target) in enumerate(visible):
+                widget.item(row, 0).setData(Qt.ItemDataRole.UserRole, target)
+                if target is not None:
+                    widget.item(row, 0).setToolTip("Double-click to follow in disassembly")
+
+    def follow_api(self, widget, row):
+        if not self.connected or self.busy or self.session.exited:
+            return
+        item = widget.item(row, 0)
+        target = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if target is not None:
+            self.goto(target)
+        else:
+            self.statusBar().showMessage("Forwarded or unresolved API: no direct code address.")
 
     def render_breakpoints(self, addresses):
         breakpoints = set(addresses)

@@ -17,6 +17,7 @@ COLORS = {
     "dump": "#b0c4de",
     "cpu": "#87d4a6",
     "log": "#e5c17b",
+    "modules": "#9bbce4",
 }
 
 
@@ -110,6 +111,11 @@ def debugger_icon(name: str) -> QIcon:
                     line(offset, 19, offset, 22)
                     line(2, offset, 5, offset)
                     line(19, offset, 22, offset)
+            elif name == "modules":
+                p.drawRoundedRect(3, 3, 12, 12, 2, 2)
+                p.drawRoundedRect(9, 9, 12, 12, 2, 2)
+                line(12, 13, 18, 13)
+                line(12, 17, 18, 17)
             elif name == "log":
                 p.drawRoundedRect(5, 3, 14, 18, 2, 2)
                 for y in (8, 12, 16):
