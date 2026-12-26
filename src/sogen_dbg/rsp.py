@@ -74,7 +74,22 @@ def xml_registers(read_xml) -> list[Register]:
         if name in seen:
             raise RspError("Recursive target XML")
         seen.add(name)
-        root = ET.fromstring(read_xml(name))
+        data = read_xml(name)
+        try:
+            root = ET.fromstring(data)
+        except ET.ParseError as exc:
+            # GDB's target DTD declares the xi namespace. Sogen ships
+            # target.xml with xi:include but without an explicit declaration;
+            # ElementTree deliberately does not load external DTDs.
+            if "unbound prefix" not in str(exc) or b"<xi:include" not in data:
+                raise RspError(f"Invalid target XML {name}: {exc}") from exc
+            fixed = re.sub(rb"<(target|feature)(?=[\s>])",
+                           rb'<\1 xmlns:xi="http://www.w3.org/2001/XInclude"',
+                           data, count=1)
+            try:
+                root = ET.fromstring(fixed)
+            except ET.ParseError as nested:
+                raise RspError(f"Invalid target XML {name}: {nested}") from nested
         for node in root.iter():
             tag = node.tag.split("}")[-1]
             if tag == "architecture":

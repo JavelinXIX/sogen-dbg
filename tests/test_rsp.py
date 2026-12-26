@@ -130,6 +130,19 @@ class RspTests(unittest.TestCase):
         regs = xml_registers(docs.__getitem__)
         self.assertEqual((regs[1].name, regs[1].number, regs[1].offset), ("rip", 16, 8))
 
+    def test_xml_registers_sogen_dtd_namespace(self):
+        docs = {
+            "target.xml": b'<?xml version="1.0"?><!DOCTYPE target SYSTEM "gdb-target.dtd"><target><architecture>i386:x86-64</architecture><xi:include href="core.xml"/><xi:include href="segments.xml"/></target>',
+            "core.xml": b'<feature><reg name="rax" bitsize="64"/><reg name="rip" bitsize="64" regnum="16"/></feature>',
+            "segments.xml": b'<feature><reg name="fs_base" bitsize="64"/></feature>',
+        }
+        regs = xml_registers(docs.__getitem__)
+        self.assertEqual([(r.name, r.number, r.offset) for r in regs],
+                         [("rax", 0, 0), ("rip", 16, 8), ("fs_base", 17, 16)])
+        docs["target.xml"] = b"<target><bad:include/></target>"
+        with self.assertRaises(RspError):
+            xml_registers(docs.__getitem__)
+
     def test_roundtrip(self):
         server = FakeRsp()
         client = RspClient.connect(server.port)
