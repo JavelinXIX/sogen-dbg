@@ -72,7 +72,7 @@ and `startup_error`. Console output is sent to stderr, not stdout.
 | Operation | Arguments | Result |
 | --- | --- | --- |
 | describe | none | Version and operations |
-| status | none | Stop reason, RIP, connection and breakpoints |
+| status | none | Stop reason, architecture, IP, connection and breakpoints |
 | context | optional code_address, dump_address | Current CPU state, disassembly, dump, stack, modules |
 | registers | none | Register name → hexadecimal value |
 | set_register | name, value | Register readback |
@@ -110,7 +110,7 @@ are required.
 The synchronous `run`, `step`, `step_over`, and `step_out` commands remain
 available. For interactive AI control, send `run_async` on a persistent JSONL
 stream; the reply indicates that execution was started, with `running:true` and
-no current RIP. The optional `mode` is one of `run` (default), `step`,
+no current IP. The optional `mode` is one of `run` (default), `step`,
 `step_over`, or `step_out`.
 
 Send these requests one at a time, reading each reply:
@@ -134,10 +134,19 @@ Execution results include an `execution` object: `mode` (internal run mode),
 `target` (hex address or null), `completed` (true for a completed step),
 and `pause_requested`. Step Over/Out stop early on other breakpoints,
 library events, exceptions or an interrupt rather than skipping them.
-A return-address hit only counts as complete when the expected caller RSP
-and, if reported, the thread match. No temporary breakpoint is added to the
-user breakpoint list. Step Out uses Windows x64 PE unwind metadata; unsupported
-or missing image information is an error, rather than guessing a frame.
+A return-address hit only counts as complete when the expected caller stack
+pointer and, if reported, the thread match. x86 also allows aligned RET imm16
+argument cleanup. No temporary breakpoint is added to the user breakpoint list.
+Step Out uses x64 PE unwind metadata or a verified x86 EBP frame/near RET;
+unverifiable frames fail explicitly.
+
+`status`, execution results and `context` include `architecture` (`x86` or
+`x64`) and `bits`. Use `ip` in status/execution results for architecture-neutral
+automation. `rip` is retained for x64; `eip` is provided for x86, with the other
+key null. All are null while running. `registers` exposes the actual target
+register names; use ESP/EIP/EAX and 4-byte pointers on x86, RSP/RIP/RAX and
+8-byte pointers on x64. Launch auto-detects PE32 versus PE32+; for external
+32-bit sessions use Sogen `--gdb-arch 32bits`.
 
 ## Batch and AI automation
 
@@ -203,7 +212,7 @@ release intentionally uses local CLI/JSONL instead of an MCP service.
 
 ```sh
 pip install -e '.[test]'
-pytest -q tests/test_cli.py tests/test_rsp.py tests/test_session.py tests/test_modules.py tests/test_unwind.py
+pytest -q tests/test_cli.py tests/test_rsp.py tests/test_session.py tests/test_modules.py tests/test_unwind.py tests/test_x86.py
 ```
 
 These tests start benign synthetic RSP servers and exercise the public CLI in a

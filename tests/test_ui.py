@@ -139,6 +139,34 @@ class UiTests(unittest.TestCase):
             app.processEvents()
             server.close()
 
+    def test_x86_cpu_workspace(self):
+        from test_x86 import FakeX86
+        app = QApplication.instance() or QApplication([])
+        server = FakeX86()
+        window = MainWindow()
+        window.show()
+        try:
+            window.connect_port(server.port)
+            deadline = time.monotonic() + 5
+            while window.busy and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            self.assertFalse(window.busy)
+            self.assertTrue(window.connected)
+            self.assertEqual(window.disasm.item(0, ADDRESS_COLUMN).text(), "00001000")
+            names = {window.regs.item(row, 0).text() for row in range(window.regs.rowCount())}
+            self.assertIn("EIP", names)
+            self.assertNotIn("RIP", names)
+            self.assertEqual(window.stack.item(0, 0).text(), "00002000")
+            self.assertEqual(window.stack.item(1, 0).text(), "00002004")
+            self.assertEqual(window.stack.item(0, 1).text(), "00000000")
+        finally:
+            window.session.disconnect()
+            window.connected = False
+            window.close()
+            app.processEvents()
+            server.close()
+
     def test_module_api_workspace(self):
         app = QApplication.instance() or QApplication([])
         app.setStyle("Fusion")

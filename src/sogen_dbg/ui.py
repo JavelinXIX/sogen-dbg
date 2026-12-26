@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 from . import __version__
 from .icons import debugger_icon
 from .rsp import RspError
-from .session import DebugSession, REGISTERS, address_value
+from .session import DebugSession, address_value
 
 STYLE = """
 QWidget { background: #171c24; color: #d9e2ec; }
@@ -314,7 +314,7 @@ class MainWindow(QMainWindow):
         self.tabs.currentChanged.connect(lambda index: self.view_actions[index].setChecked(True))
         menu_view.addSeparator()
         action("goto", "Go to address…", self.goto_dialog, "Ctrl+G", menu_view, "goto")
-        action("ip", "Follow RIP", self.follow_rip, "Ctrl+Home", menu_view, "ip")
+        action("ip", "Follow IP", self.follow_rip, "Ctrl+Home", menu_view, "ip")
         action("dump", "Go to dump…", self.dump_dialog, "Ctrl+D", menu_view, "dump")
 
         action("run", "Run", lambda: self.execute("continue"), "F9", menu_debug, "run")
@@ -504,37 +504,39 @@ class MainWindow(QMainWindow):
         previous = self.snapshot["registers"] if self.snapshot else {}
         regs = data["registers"]
         self.snapshot = data
-        rip = regs["rip"]
+        arch = self.session.architecture
+        ip = regs[arch.ip]
         fill(self.disasm, [
-            ("", f"{i.address:016X}", i.raw.hex(" ").upper(), f"{i.mnemonic} {i.operands}".rstrip())
+            ("", f"{i.address:0{self.session.architecture.hex_width}X}", i.raw.hex(" ").upper(), f"{i.mnemonic} {i.operands}".rstrip())
             for i in data["code"]
         ])
         for row, ins in enumerate(data["code"]):
             item = self.disasm.item(row, ADDRESS_COLUMN)
             item.setData(Qt.ItemDataRole.UserRole, ins.address)
-            if ins.address == rip:
+            if ins.address == ip:
                 for col in range(self.disasm.columnCount()):
                     self.disasm.item(row, col).setBackground(QColor("#315575"))
                 self.disasm.selectRow(row)
-        fill(self.regs, [(r.upper(), "—" if regs[r] is None else f"{regs[r]:016X}")
-                         for r in REGISTERS if r in regs])
+        fill(self.regs, [(r.upper(), "—" if regs[r] is None else f"{regs[r]:0{self.session.architecture.hex_width}X}")
+                         for r in arch.registers if r in regs])
         for row in range(self.regs.rowCount()):
             name = self.regs.item(row, 0).text().lower()
             if name in previous and previous[name] != regs[name]:
                 self.regs.item(row, 1).setForeground(QColor("#ffcc77"))
         chunks = [data["dump"][i:i+16] for i in range(0, len(data["dump"]), 16)]
         fill(self.dump, [
-            (f"{data['dump_address'] + i*16:016X}", raw.hex(" ").upper(),
+            (f"{data['dump_address'] + i*16:0{self.session.architecture.hex_width}X}", raw.hex(" ").upper(),
              "".join(chr(x) if 32 <= x < 127 else "." for x in raw))
             for i, raw in enumerate(chunks)
         ])
-        rsp = regs.get("rsp") or 0
+        sp = regs.get(arch.sp) or 0
+        width = arch.pointer_size
         stack = data["stack"]
-        fill(self.stack, [(f"{rsp+i:016X}", f"{int.from_bytes(stack[i:i+8], 'little'):016X}")
-                          for i in range(0, len(stack)-7, 8)])
+        fill(self.stack, [(f"{sp+i:0{self.session.architecture.hex_width}X}", f"{int.from_bytes(stack[i:i+width], 'little'):0{self.session.architecture.hex_width}X}")
+                          for i in range(0, len(stack)-width+1, width)])
         self.render_breakpoints(data["breakpoints"])
         self.render_modules(data["module_state"])
-        self.statusBar().showMessage(f"Stopped {data['stop_reason']} · RIP {rip:016X}")
+        self.statusBar().showMessage(f"Stopped {data['stop_reason']} · {arch.name} · {arch.ip.upper()} {ip:0{self.session.architecture.hex_width}X}")
         for error in data["errors"]:
             self.log(error)
 
@@ -563,7 +565,7 @@ class MainWindow(QMainWindow):
         self.module_data = state["items"]
         self.selected_module = None
         fill(self.module_table, [
-            (m.name, f"{m.base:016X}", "EXE" if m.executable else
+            (m.name, f"{m.base:0{self.session.architecture.hex_width}X}", "EXE" if m.executable else
              "DLL" if m.name.lower().endswith(".dll") else "Image")
             for m in self.module_data
         ])
@@ -600,7 +602,7 @@ class MainWindow(QMainWindow):
         m = data["module"]
         errors = data["errors"]
         self.api_status.setText(
-            f"{m.name}  ·  {m.base:016X}  ·  "
+            f"{m.name}  ·  {m.base:0{self.session.architecture.hex_width}X}  ·  "
             f"{len(data['exports'])} exports  /  {len(data['imports'])} imports"
             + ("  |  " + "; ".join(f"{key}: {value}" for key, value in errors.items())
                if errors else "")
@@ -617,12 +619,12 @@ class MainWindow(QMainWindow):
             return
         keyword = text.strip().casefold()
         exports = [
-            ((e.name, e.ordinal, f"{e.address:016X}" if e.address is not None else "—",
+            ((e.name, e.ordinal, f"{e.address:0{self.session.architecture.hex_width}X}" if e.address is not None else "—",
               e.forwarder or ""), e.address)
             for e in self.api_data["exports"]
         ]
         imports = [
-            ((i.dll, i.name, f"{i.iat_address:016X}", f"{i.iat_value:016X}"), i.target)
+            ((i.dll, i.name, f"{i.iat_address:0{self.session.architecture.hex_width}X}", f"{i.iat_value:0{self.session.architecture.hex_width}X}"), i.target)
             for i in self.api_data["imports"]
         ]
         for widget, rows in ((self.exports_table, exports), (self.imports_table, imports)):
@@ -698,7 +700,7 @@ class MainWindow(QMainWindow):
             marker.setData(Qt.ItemDataRole.AccessibleTextRole,
                            "Breakpoint enabled" if enabled else "Breakpoint not set")
             address.setForeground(QColor("#ff8a96" if enabled else "#d9e2ec"))
-        fill(self.bps, [(f"{address:016X}", "Execution") for address in sorted(breakpoints)])
+        fill(self.bps, [(f"{address:0{self.session.architecture.hex_width}X}", "Execution") for address in sorted(breakpoints)])
         self.render_api_breakpoints(breakpoints)
 
     def on_disasm_click(self, row, column):
@@ -777,7 +779,7 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         menu.addAction("Toggle breakpoint", self.toggle_selected)
         menu.addAction("Follow in dump", self.follow_selected_dump)
-        menu.addAction("Follow RIP", self.follow_rip)
+        menu.addAction("Follow IP", self.follow_rip)
         menu.exec(self.disasm.viewport().mapToGlobal(position))
 
     def register_menu(self, position):
@@ -826,7 +828,7 @@ class MainWindow(QMainWindow):
         if address is None:
             return
         row = self.dump.currentRow()
-        text, ok = QInputDialog.getText(self, f"Write memory at {address:016X}",
+        text, ok = QInputDialog.getText(self, f"Write memory at {address:0{self.session.architecture.hex_width}X}",
                                         "Hex bytes", text=self.dump.item(row, 1).text())
         if ok:
             try:

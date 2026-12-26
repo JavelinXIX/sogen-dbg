@@ -198,9 +198,12 @@ class DebugCommands:
     def _status_stopped(self):
         s = self.session
         connected = s.client is not None
+        arch = s.architecture
+        ip = hx(s.registers().get(arch.ip)) if connected and not s.exited else None
         return {"connected": connected, "exited": s.exited, "stop_reason": s.stop_reason or None,
-                "running": False,
-                "rip": hx(s.registers().get("rip")) if connected and not s.exited else None,
+                "running": False, "architecture": arch.name if connected else None,
+                "bits": arch.bits if connected else None, "ip": ip,
+                "rip": ip if arch.bits == 64 else None, "eip": ip if arch.bits == 32 else None,
                 "breakpoints": [hx(x) for x in sorted(s.breakpoints)]}
 
     def status(self):
@@ -208,7 +211,7 @@ class DebugCommands:
             if self._job["done"].is_set() and self._job["result"] is not None:
                 return self._job["result"]
             return {**self._job["initial"], "running": not self._job["done"].is_set(),
-                    "rip": None, "stop_reason": None, "pending_result": True}
+                    "ip": None, "rip": None, "eip": None, "stop_reason": None, "pending_result": True}
         return self._status_stopped()
 
     def require_stopped(self):
@@ -255,7 +258,7 @@ class DebugCommands:
             self.session.end_execution()
             self._job = None
             raise
-        return {**initial, "running": True, "rip": None, "stop_reason": None,
+        return {**initial, "running": True, "ip": None, "rip": None, "eip": None, "stop_reason": None,
                 "pending_result": True}
 
     def _wait(self, timeout):
@@ -373,19 +376,20 @@ class DebugCommands:
             s.write_memory(address, data)
             return {"address": hx(address), "size": len(data)}
         if op == "disassemble":
-            address = addr(request["address"]) if "address" in request else s.registers()["rip"]
+            address = addr(request["address"]) if "address" in request else s.registers()[s.architecture.ip]
             size = integer(request.get("size", 192), minimum=1, maximum=4096, label="size")
             data = s.read_window(address, size)
             return {"address": hx(address), "requested_size": size, "read_size": len(data),
-                    "instructions": instructions_json(disassemble(data, address))}
+                    "instructions": instructions_json(disassemble(data, address, s.architecture))}
         if op == "context":
             code_address = addr(request["code_address"]) if "code_address" in request else None
             dump_address = addr(request["dump_address"]) if "dump_address" in request else None
             data = s.inspect(code_address, dump_address)
-            return {"registers": registers_json(data["registers"]),
+            return {"architecture": s.architecture.name, "bits": s.architecture.bits,
+                    "registers": registers_json(data["registers"]),
                     "instructions": instructions_json(data["code"]),
                     "dump_address": hx(data["dump_address"]), "dump": data["dump"].hex(),
-                    "stack_address": hx(data["registers"].get("rsp")), "stack": data["stack"].hex(),
+                    "stack_address": hx(data["registers"].get(s.architecture.sp)), "stack": data["stack"].hex(),
                     "breakpoints": [hx(x) for x in data["breakpoints"]],
                     "modules": modules_json(data["module_state"]),
                     "stop_reason": data["stop_reason"], "errors": data["errors"]}
@@ -470,7 +474,7 @@ def main(argv=None):
     parser.add_argument("--connect", type=int, metavar="PORT", help="Attach to a local Sogen RSP listener")
     parser.add_argument("--analyzer", default="analyzer", help="Sogen analyzer executable for launch")
     parser.add_argument("--root", type=Path, help="Disposable Sogen emulation root")
-    parser.add_argument("--exe", type=Path, help="x64 EXE already inside root/filesys/c")
+    parser.add_argument("--exe", type=Path, help="x86/x64 EXE already inside root/filesys/c")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--request", action="append", help="JSON request; repeat for one persistent session")
     source.add_argument("--script", type=Path, help="JSONL script file (default: read requests from stdin)")

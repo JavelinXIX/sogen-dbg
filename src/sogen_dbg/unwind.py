@@ -153,3 +153,130 @@ def caller_return(read_memory, modules, regs):
         return target, slot + 8
     except PEError as exc:
         raise RspError(f"Step out: {exc}") from exc
+
+
+def caller_return_x86(read_memory, regs, observed=None):
+    """Recover x86 frame-based and near-RET returns, without guessing FPO frames.
+
+    For a frame body require a CALL to a recognizable EBP prologue (including a
+    single static import thunk) and a straight-line prefix preserving EBP.
+    Unlike AMD64, PE32 has no universal unwind metadata.
+    """
+    from capstone import CS_MODE_32, CS_GRP_CALL, CS_GRP_JUMP, CS_GRP_RET
+    from capstone.x86 import X86_REG_EBP
+
+    ip, sp = _reg(regs, "eip"), _reg(regs, "esp")
+    decoder = Cs(CS_ARCH_X86, CS_MODE_32)
+    decoder.detail = True
+
+    def read(address, length):
+        if not 0x1000 <= address < 2**32 or address + length > 2**32:
+            raise RspError("Invalid x86 address")
+        raw = read_memory(address, length)
+        if len(raw) != length:
+            raise RspError("Short x86 read")
+        return raw
+
+    def word(address):
+        return int.from_bytes(read(address, 4), "little")
+
+    def insn(address):
+        for count in (15, 6, 3, 2, 1):
+            try:
+                return next(decoder.disasm(read(address, count), address), None)
+            except RspError:
+                continue
+        return None
+
+    def static_target(instruction):
+        if not instruction.operands:
+            return None
+        op = instruction.operands[0]
+        if op.type == X86_OP_IMM:
+            return op.imm & 0xffffffff
+        if op.type == X86_OP_MEM and not (op.mem.base or op.mem.index or op.mem.segment):
+            return word(op.mem.disp & 0xffffffff)
+        return None
+
+    def call_targets(ret, slot):
+        for n in range(2, 16):
+            address = ret - n
+            try:
+                call = next(decoder.disasm(read(address, n), address), None)
+                if not call or call.size != n or not call.group(CS_GRP_CALL):
+                    continue
+                start = static_target(call)
+                # Register-indirect calls cannot be reconstructed from the
+                # callee's volatile registers. Use the entry actually observed
+                # during single-step, with the same original stack slot.
+                if start is None and observed is not None and observed[1:] == (slot, ret):
+                    yield observed[0]
+                if start is not None:
+                    yield start
+                    thunk = insn(start)
+                    if thunk and thunk.mnemonic == "jmp":
+                        dest = static_target(thunk)
+                        if dest is not None:
+                            yield dest
+            except RspError:
+                continue
+
+    current = insn(ip)
+    if not current:
+        _fail("cannot decode current x86 instruction")
+    if current.mnemonic == "ret":
+        # At a near RET, ESP identifies the slot even in an FPO function.
+        cleanup = current.operands[0].imm if current.operands else 0
+        if not 0 <= cleanup <= 0xffff:
+            _fail("invalid x86 RET cleanup")
+        target = word(sp)
+        read(target, 1)
+        if target == ip or sp + 4 + cleanup >= 2**32:
+            _fail("implausible x86 return")
+        return target, sp + 4 + cleanup, False
+
+    # At the beginning of the prologue the frame has not yet been established.
+    slots = []
+    if current.mnemonic == "push" and current.op_str == "ebp":
+        slots.append((sp, ip, False))
+    if current.mnemonic == "mov" and current.op_str == "ebp, esp":
+        slots.append((sp + 4, ip - 1, False))
+    bp = regs.get("ebp")
+    if bp is not None and sp <= bp <= sp + 1024 * 1024 and bp % 4 == 0:
+        slots.append((bp + 4, None, True))
+    for slot, entry, frame in slots:
+        if slot % 4 or slot + 4 >= 2**32:
+            continue
+        try:
+            target = word(slot)
+            if target == ip:
+                continue
+            read(target, 1)
+            for start in call_targets(target, slot):
+                if entry is not None and start != entry:
+                    continue
+                if not 0 <= ip - start <= 4096:
+                    continue
+                prefix = read(start, 3)
+                if prefix not in (b"\x55\x89\xe5", b"\x55\x8b\xec"):
+                    continue
+                if frame:
+                    if ip < start + 3:
+                        continue
+                    data = read(start + 3, ip - start - 3)
+                    end = start + 3
+                    for instruction in decoder.disasm(data, end):
+                        # Branches, frame-pointer writes and epilogues make
+                        # this simple frame proof insufficient.
+                        if (instruction.group(CS_GRP_JUMP)
+                                or instruction.group(CS_GRP_RET)
+                                or instruction.mnemonic in ("leave", "enter")
+                                or X86_REG_EBP in instruction.regs_access()[1]):
+                            break
+                        end = instruction.address + instruction.size
+                    if end != ip:
+                        continue
+                return target, slot + 4, True
+        except RspError:
+            continue
+    _fail("cannot verify x86 caller frame (FPO, dynamic/indirect call or nonstandard frame); step to RET or set a breakpoint manually")

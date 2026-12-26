@@ -9,16 +9,13 @@ import subprocess
 import time
 import threading
 
-from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_GRP_CALL
+from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32, CS_GRP_CALL
 from .rsp import RspClient, RspError, ResumeCancelled
 from .modules import Module, loaded_modules, inspect_module
-from .unwind import caller_return
+from .unwind import caller_return, caller_return_x86
+from .arch import AMD64, X86, pe_architecture
 
-REGISTERS = [
-    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
-    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
-    "rip", "eflags", "cs", "ss", "ds", "es", "fs", "gs",
-]
+REGISTERS = list(AMD64.registers)
 
 
 @dataclass(frozen=True)
@@ -30,8 +27,8 @@ class Instruction:
     call: bool
 
 
-def disassemble(data: bytes, address: int) -> list[Instruction]:
-    decoder = Cs(CS_ARCH_X86, CS_MODE_64)
+def disassemble(data: bytes, address: int, architecture=AMD64) -> list[Instruction]:
+    decoder = Cs(CS_ARCH_X86, CS_MODE_32 if architecture == X86 else CS_MODE_64)
     decoder.detail = True
     decoder.skipdata = True
     return [
@@ -48,8 +45,8 @@ def address_value(text: str) -> int:
     return address
 
 
-def guest_executable(root: Path, sample: Path) -> str:
-    """Require a PE32+ AMD64 EXE already placed inside a disposable root."""
+def _guest_target(root: Path, sample: Path):
+    """Require a supported EXE already placed inside a disposable root."""
     root = root.resolve()
     filesys = (root / "filesys" / "c").resolve()
     filesys.relative_to(root)
@@ -66,14 +63,19 @@ def guest_executable(root: Path, sample: Path) -> str:
         machine = struct.unpack_from("<H", header, 4)[0]
         characteristics = struct.unpack_from("<H", header, 22)[0]
         magic = struct.unpack_from("<H", header, 24)[0]
-        if machine != 0x8664 or magic != 0x20B or characteristics & 0x2000:
-            raise ValueError("Initial release supports x86-64 EXEs only, not DLLs")
+        if characteristics & 0x2000:
+            raise ValueError("Expected an EXE, not a DLL")
+        arch = pe_architecture(machine, magic)
     # Current Sogen loads the API-set map from the real system DLL.
     # Older emulation roots stored a separate binary map.
     schema = root / "filesys/c/windows/system32/apisetschema.dll"
     if not schema.is_file() and not (root / "api-set.bin").is_file():
         raise ValueError("Invalid emulation root: missing apisetschema.dll or legacy api-set.bin")
-    return "c:/" + relative.as_posix()
+    return "c:/" + relative.as_posix(), arch
+
+
+def guest_executable(root: Path, sample: Path) -> str:
+    return _guest_target(root, sample)[0]
 
 
 class DebugSession:
@@ -90,6 +92,11 @@ class DebugSession:
         self._pause_requested = threading.Event()
         self._executing = False
         self.last_execution = None
+        self._x86_entry = None
+
+    @property
+    def architecture(self):
+        return getattr(self.client, "architecture", AMD64)
 
     def attach(self, port: int):
         if self.client:
@@ -103,7 +110,7 @@ class DebugSession:
         self.breakpoints.clear()
 
     def launch(self, analyzer: str, root: Path, sample: Path):
-        guest = guest_executable(root, sample)
+        guest, arch = _guest_target(root, sample)
         # Bind only loopback. A narrow race between allocating and listening
         # remains; never run this in a shared/untrusted host environment.
         with socket.socket() as sock:
@@ -111,6 +118,7 @@ class DebugSession:
             port = sock.getsockname()[1]
         self.process = subprocess.Popen(
             [analyzer, "-d", "--bind", "127.0.0.1", "--port", str(port),
+             *(["--gdb-arch", "32bits"] if arch == X86 else []),
              "-e", str(root.resolve()), guest],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -122,6 +130,8 @@ class DebugSession:
                     raise RspError(f"Sogen exited with code {self.process.returncode}")
                 try:
                     self.attach(port)
+                    if self.architecture != arch:
+                        raise RspError(f"PE is {arch.name}, but Sogen exposes {self.architecture.name} registers")
                     return
                 except ConnectionRefusedError:
                     time.sleep(0.1)
@@ -148,6 +158,7 @@ class DebugSession:
         self.exited = False
         self._module_state = None
         self.last_execution = None
+        self._x86_entry = None
 
     def _client(self) -> RspClient:
         if not self.client or self.exited:
@@ -179,7 +190,7 @@ class DebugSession:
     def set_breakpoint(self, address: int, enabled: bool) -> bool:
         """Idempotently set or remove an execution breakpoint; return changed."""
         client = self._client()
-        if not 0 <= address < 2**64:
+        if not 0 <= address < 1 << self.architecture.bits:
             raise ValueError("Invalid breakpoint address")
         if (address in self.breakpoints) == enabled:
             return False
@@ -196,6 +207,9 @@ class DebugSession:
     def read_window(self, address: int, size: int) -> bytes:
         # Avoid all-or-nothing reads across an unmapped page boundary.
         client = self._client()
+        if not 0 <= address < 1 << self.architecture.bits or size < 0:
+            raise ValueError("Invalid memory window")
+        size = min(size, (1 << self.architecture.bits) - address)
         result = bytearray()
         while len(result) < size:
             start = address + len(result)
@@ -234,7 +248,18 @@ class DebugSession:
 
     def _step(self):
         client = self._client()
-        ip = client.registers()["rip"]
+        regs = client.registers()
+        ip = regs[self.architecture.ip]
+        if self.architecture == X86:
+            # Capture an actually observed function entry before executing its
+            # frame prologue; needed for register-indirect x86 calls.
+            try:
+                if client.read_memory(ip, 3) in (b"\x55\x89\xe5", b"\x55\x8b\xec"):
+                    sp = regs[self.architecture.sp]
+                    ret = int.from_bytes(client.read_memory(sp, 4), "little")
+                    self._x86_entry = (self._thread(self.stop_reason), (ip, sp, ret))
+            except (RspError, ValueError):
+                pass
         had_breakpoint = ip in self.breakpoints
         if had_breakpoint:
             client.breakpoint(ip, False)
@@ -262,39 +287,45 @@ class DebugSession:
 
     def _continue(self):
         client = self._client()
-        if client.registers()["rip"] in self.breakpoints:
+        if client.registers()[self.architecture.ip] in self.breakpoints:
             reply = self._step()
             if self.exited or not self._is_trap(reply) or self._pause_requested.is_set():
                 return reply
-            if client.registers()["rip"] in self.breakpoints:
+            if client.registers()[self.architecture.ip] in self.breakpoints:
                 return reply
         return self._resume("c")
 
-    def _run_to(self, target, expected_rsp, thread):
+    def _run_to(self, target, expected_rsp, thread, allow_cleanup=False):
         """Use an ephemeral breakpoint; respect intervening user/library stops."""
         client = self._client()
         temporary = target not in self.breakpoints
         if temporary:
             client.breakpoint(target, True)
         try:
-            if client.registers()["rip"] in self.breakpoints:
+            if client.registers()[self.architecture.ip] in self.breakpoints:
                 reply = self._step()
                 if self.exited or not self._is_trap(reply) or self._pause_requested.is_set():
                     return reply, False
-                if client.registers()["rip"] in self.breakpoints | {target}:
-                    return reply, self._at_target(target, expected_rsp, thread)
+                if client.registers()[self.architecture.ip] in self.breakpoints | {target}:
+                    return reply, self._at_target(target, expected_rsp, thread, allow_cleanup)
             reply = self._resume("c")
-            return reply, self._at_target(target, expected_rsp, thread)
+            return reply, self._at_target(target, expected_rsp, thread, allow_cleanup)
         finally:
             if temporary and not self.exited and self.client is client:
                 self._restore_breakpoint(client, target, False)
 
-    def _at_target(self, target, expected_rsp, thread):
+    def _at_target(self, target, expected_rsp, thread, allow_cleanup=False):
         if self.exited or not self._is_trap(self.stop_reason):
             return False
         regs = self.registers()
         current_thread = self._thread(self.stop_reason)
-        return (regs["rip"] == target and regs.get("rsp") == expected_rsp
+        sp = regs.get(self.architecture.sp)
+        # stdcall/fastcall may pop arguments with RET imm16; x64 requires
+        # the exact pre-CALL or unwound stack pointer.
+        stack_matches = sp == expected_rsp or (
+            allow_cleanup and sp is not None and 0 < sp - expected_rsp <= 0xffff
+            and (sp - expected_rsp) % 4 == 0)
+        return (regs[self.architecture.ip] == target and stack_matches
                 and (thread is None or current_thread == thread))
 
     def run(self, mode: str, *, prepared=False):
@@ -307,24 +338,32 @@ class DebugSession:
                 reply = self._step()
                 completed = self._is_trap(reply)
             elif mode == "continue":
+                self._x86_entry = None
                 reply = self._continue()
             elif mode in ("over", "out"):
                 regs = self.registers()
                 thread = self._thread(self.stop_reason)
+                allow_cleanup = self.architecture == X86
                 if mode == "over":
-                    ip = regs["rip"]
-                    insns = disassemble(self.read_window(ip, 15), ip)
+                    self._x86_entry = None
+                    ip = regs[self.architecture.ip]
+                    insns = disassemble(self.read_window(ip, 15), ip, self.architecture)
                     if not insns or not insns[0].call:
                         reply = self._step()
                         completed = self._is_trap(reply)
                         return reply
-                    target, expected_rsp = ip + len(insns[0].raw), regs["rsp"]
+                    target, expected_rsp = ip + len(insns[0].raw), regs[self.architecture.sp]
                 else:
-                    modules = self.modules()
-                    if not modules["available"]:
-                        raise RspError("Step out: loaded PE images unavailable")
-                    target, expected_rsp = caller_return(self.read_memory, modules["items"], regs)
-                reply, completed = self._run_to(target, expected_rsp, thread)
+                    if self.architecture == X86:
+                        observed = self._x86_entry[1] if self._x86_entry and self._x86_entry[0] == thread else None
+                        target, expected_rsp, allow_cleanup = caller_return_x86(self.read_memory, regs, observed)
+                    else:
+                        modules = self.modules()
+                        if not modules["available"]:
+                            raise RspError("Step out: loaded PE images unavailable")
+                        target, expected_rsp = caller_return(self.read_memory, modules["items"], regs)
+                self._x86_entry = None
+                reply, completed = self._run_to(target, expected_rsp, thread, allow_cleanup)
             else:
                 raise ValueError("Unknown execution mode")
             return reply
@@ -374,20 +413,21 @@ class DebugSession:
 
     def inspect(self, code_address: int | None = None, dump_address: int | None = None):
         regs = self._client().registers()
-        rip = regs["rip"]
-        rsp = regs.get("rsp")
-        code = rip if code_address is None else code_address
-        dump = rip if dump_address is None else dump_address
+        ip = regs[self.architecture.ip]
+        sp = regs.get(self.architecture.sp)
+        code = ip if code_address is None else code_address
+        dump = ip if dump_address is None else dump_address
         errors = []
         windows = {}
-        for label, address, size in (("code", code, 192), ("dump", dump, 256), ("stack", rsp, 128)):
+        for label, address, size in (("code", code, 192), ("dump", dump, 256), ("stack", sp, 128)):
             try:
                 windows[label] = self.read_window(address, size) if address is not None else b""
             except RspError as exc:
                 windows[label] = b""
                 errors.append(f"{label}: {exc}")
         return {
-            "registers": regs, "code": disassemble(windows["code"], code),
+            "architecture": self.architecture.name, "bits": self.architecture.bits,
+            "registers": regs, "code": disassemble(windows["code"], code, self.architecture),
             "dump_address": dump, "dump": windows["dump"], "stack": windows["stack"],
             "breakpoints": sorted(self.breakpoints), "errors": errors,
             "stop_reason": self.stop_reason,
