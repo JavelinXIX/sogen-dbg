@@ -6,28 +6,31 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap
+from PySide6.QtCore import QObject, QSize, Qt, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget,
     QTableWidgetItem, QTabWidget, QToolBar, QVBoxLayout, QHBoxLayout, QWidget,
 )
+from . import __version__
+from .icons import debugger_icon
 from .session import DebugSession, REGISTERS, address_value
 
 STYLE = """
 QWidget { background: #171c24; color: #d9e2ec; }
 QMainWindow, QMenuBar, QToolBar { background: #202936; }
 QMenuBar::item:selected, QMenu::item:selected { background: #365571; }
-QToolBar { spacing: 5px; padding: 4px; border-bottom: 1px solid #344253; }
-QToolButton { padding: 6px 10px; border-radius: 3px; }
+QToolBar { spacing: 2px; padding: 3px 5px; border-bottom: 1px solid #344253; }
+QToolBar::separator { background: #415165; width: 1px; margin: 3px 4px; }
+QToolButton { padding: 4px; border-radius: 3px; }
 QToolButton:hover { background: #365571; }
 QToolButton:disabled { color: #677482; }
 QTableWidget, QPlainTextEdit { background: #131a23; border: 1px solid #344253; gridline-color: #222e3b; }
 QTableWidget::item:selected { background: #395c80; color: white; }
 QHeaderView::section { background: #253244; padding: 5px; border: 0; }
-QTabBar::tab { padding: 7px 16px; background: #202936; color: #aab9c9; }
+QTabBar::tab { padding: 5px 10px; background: #202936; color: #aab9c9; }
 QTabBar::tab:selected { background: #2e4259; color: #e4efff; }
 QLineEdit { background: #101721; border: 1px solid #40546a; padding: 5px; }
 QPushButton { background: #2b4158; padding: 5px 12px; border: 1px solid #3c5774; }
@@ -186,9 +189,10 @@ class MainWindow(QMainWindow):
         cpu.addWidget(bottom)
         cpu.setSizes([500, 250])
         self.tabs = QTabWidget()
-        self.tabs.addTab(cpu, "CPU")
-        self.tabs.addTab(self.bps, "Breakpoints")
-        self.tabs.addTab(self.logs, "Log")
+        self.tabs.setIconSize(QSize(16, 16))
+        self.tabs.addTab(cpu, debugger_icon("cpu"), "CPU")
+        self.tabs.addTab(self.logs, debugger_icon("log"), "Log")
+        self.tabs.addTab(self.bps, debugger_icon("breakpoint"), "Breakpoints")
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -208,34 +212,90 @@ class MainWindow(QMainWindow):
 
         self.actions = {}
         menu_file = self.menuBar().addMenu("&File")
-        menu_debug = self.menuBar().addMenu("&Debug")
         menu_view = self.menuBar().addMenu("&View")
-        toolbar = QToolBar("Debug")
-        toolbar.setMovable(False)
-        self.addToolBar(toolbar)
+        menu_debug = self.menuBar().addMenu("&Debug")
+        menu_options = self.menuBar().addMenu("&Options")
+        menu_help = self.menuBar().addMenu("&Help")
+        self.toolbar = QToolBar("Debug", self)
+        self.toolbar.setObjectName("debugToolbar")
+        self.toolbar.setMovable(False)
+        self.toolbar.setFloatable(False)
+        self.toolbar.setIconSize(QSize(19, 19))
+        self.toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.toolbar)
 
-        def action(key, label, slot, shortcut, menu, tool=False):
+        def action(key, label, slot, shortcut, menu, icon_name=None):
             a = QAction(label, self)
             if shortcut:
                 a.setShortcut(QKeySequence(shortcut))
+            tooltip = f"{label} ({a.shortcut().toString()})" if shortcut else label
+            a.setToolTip(tooltip)
+            a.setStatusTip(tooltip)
             a.triggered.connect(slot)
+            if icon_name:
+                a.setIcon(debugger_icon(icon_name))
             menu.addAction(a)
-            if tool:
-                toolbar.addAction(a)
             self.actions[key] = a
+            return a
 
-        action("launch", "Open EXE…", self.open_exe, "Ctrl+O", menu_file, True)
-        action("attach", "Connect…", self.connect_dialog, "Ctrl+Shift+O", menu_file, True)
-        action("disconnect", "Disconnect", self.disconnect, "Ctrl+F2", menu_file, True)
-        toolbar.addSeparator()
-        action("run", "Run", lambda: self.execute("continue"), "F9", menu_debug, True)
-        action("pause", "Pause", self.pause, "F12", menu_debug, True)
-        action("step", "Step into", lambda: self.execute("step"), "F7", menu_debug, True)
-        action("over", "Step over", lambda: self.execute("over"), "F8", menu_debug, True)
-        action("bp", "Toggle breakpoint", self.toggle_selected, "F2", menu_debug, True)
-        action("goto", "Go to address…", self.goto_dialog, "Ctrl+G", menu_view)
-        action("ip", "Follow RIP", self.follow_rip, "Ctrl+Home", menu_view, True)
-        action("dump", "Go to dump…", self.dump_dialog, "Ctrl+D", menu_view)
+        action("launch", "Open EXE…", self.open_exe, "Ctrl+O", menu_file, "open")
+        action("attach", "Connect…", self.connect_dialog, "Ctrl+Shift+O", menu_file, "connect")
+        action("disconnect", "Disconnect", self.disconnect, "Ctrl+F2", menu_file, "disconnect")
+
+        # Menu entries and the tab bar navigate the same views.
+        self.view_group = QActionGroup(self)
+        self.view_group.setExclusive(True)
+        self.view_actions = []
+        for index in range(self.tabs.count()):
+            a = QAction(self.tabs.tabIcon(index), self.tabs.tabText(index), self)
+            a.setCheckable(True)
+            a.setChecked(index == self.tabs.currentIndex())
+            a.triggered.connect(lambda checked=False, i=index: self.tabs.setCurrentIndex(i))
+            self.view_group.addAction(a)
+            self.view_actions.append(a)
+            menu_view.addAction(a)
+        self.tabs.currentChanged.connect(lambda index: self.view_actions[index].setChecked(True))
+        menu_view.addSeparator()
+        action("goto", "Go to address…", self.goto_dialog, "Ctrl+G", menu_view, "goto")
+        action("ip", "Follow RIP", self.follow_rip, "Ctrl+Home", menu_view, "ip")
+        action("dump", "Go to dump…", self.dump_dialog, "Ctrl+D", menu_view, "dump")
+
+        action("run", "Run", lambda: self.execute("continue"), "F9", menu_debug, "run")
+        action("pause", "Pause", self.pause, "F12", menu_debug, "pause")
+        menu_debug.addSeparator()
+        action("step", "Step into", lambda: self.execute("step"), "F7", menu_debug, "step")
+        action("over", "Step over", lambda: self.execute("over"), "F8", menu_debug, "over")
+        menu_debug.addSeparator()
+        action("bp", "Toggle breakpoint", self.toggle_selected, "F2", menu_debug, "breakpoint")
+
+        # Compact icon toolbar with groups; use the same QActions as the menus
+        # so availability, shortcuts, and state cannot drift apart.
+        for group in (
+            ("launch", "attach", "disconnect"),
+            ("run", "pause"),
+            ("step", "over"),
+            ("bp",),
+            ("ip", "goto", "dump"),
+        ):
+            if self.toolbar.actions():
+                self.toolbar.addSeparator()
+            for key in group:
+                self.toolbar.addAction(self.actions[key])
+
+        self.toolbar_labels = QAction("Show toolbar labels", self)
+        self.toolbar_labels.setCheckable(True)
+        self.toolbar_labels.toggled.connect(
+            lambda shown: self.toolbar.setToolButtonStyle(
+                Qt.ToolButtonStyle.ToolButtonTextBesideIcon if shown
+                else Qt.ToolButtonStyle.ToolButtonIconOnly
+            )
+        )
+        menu_options.addAction(self.toolbar_labels)
+        about = QAction("About sogen-dbg", self)
+        about.triggered.connect(lambda: QMessageBox.about(
+            self, "About sogen-dbg",
+            f"sogen-dbg {__version__}\nLinux debugger frontend for the Sogen GDB remote server."))
+        menu_help.addAction(about)
         self.disasm.cellClicked.connect(self.on_disasm_click)
         self.disasm.doubleClicked.connect(
             lambda index: self.follow_selected_dump() if index.column() != BP_COLUMN else None
@@ -461,6 +521,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(str(exc))
 
     def goto(self, address):
+        self.tabs.setCurrentIndex(0)
         self.code_address = address
         self.submit(self.refresh)
 
@@ -468,10 +529,12 @@ class MainWindow(QMainWindow):
         self.prompt_address("Go to disassembly", self.goto)
 
     def follow_rip(self):
+        self.tabs.setCurrentIndex(0)
         self.code_address = None
         self.submit(self.refresh)
 
     def goto_dump(self, address):
+        self.tabs.setCurrentIndex(0)
         self.dump_address = address
         self.submit(self.refresh)
 

@@ -11,6 +11,46 @@ from test_rsp import FakeRsp
 
 
 class UiTests(unittest.TestCase):
+    def test_toolbar_and_view_navigation(self):
+        app = QApplication.instance() or QApplication([])
+        app.setStyle("Fusion")
+        app.setStyleSheet(STYLE)
+        window = MainWindow()
+        window.show()
+        try:
+            self.assertEqual(
+                [a.text().replace("&", "") for a in window.menuBar().actions()],
+                ["File", "View", "Debug", "Options", "Help"],
+            )
+            self.assertEqual(window.toolbar.toolButtonStyle(),
+                             Qt.ToolButtonStyle.ToolButtonIconOnly)
+            expected = ["launch", "attach", "disconnect", "run", "pause",
+                        "step", "over", "bp", "ip", "goto", "dump"]
+            self.assertEqual([a for a in window.toolbar.actions() if not a.isSeparator()],
+                             [window.actions[key] for key in expected])
+            for key in expected:
+                action = window.actions[key]
+                self.assertFalse(action.icon().isNull(), key)
+                self.assertIn(action.shortcut().toString(), action.toolTip())
+            self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())],
+                             ["CPU", "Log", "Breakpoints"])
+            self.assertTrue(all(not window.tabs.tabIcon(i).isNull()
+                                for i in range(window.tabs.count())))
+            window.view_actions[2].trigger()
+            self.assertEqual(window.tabs.currentIndex(), 2)
+            window.tabs.setCurrentIndex(1)
+            self.assertTrue(window.view_actions[1].isChecked())
+            self.assertFalse(window.view_actions[2].isChecked())
+            window.toolbar_labels.trigger()
+            self.assertEqual(window.toolbar.toolButtonStyle(),
+                             Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            window.toolbar_labels.trigger()
+            self.assertEqual(window.toolbar.toolButtonStyle(),
+                             Qt.ToolButtonStyle.ToolButtonIconOnly)
+        finally:
+            window.close()
+            app.processEvents()
+
     def test_cpu_workspace(self):
         app = QApplication.instance() or QApplication([])
         app.setStyle("Fusion")
@@ -64,7 +104,9 @@ class UiTests(unittest.TestCase):
             window.actions["bp"].trigger()
             wait()
             self.assertEqual(server.breakpoints, set())
-            window.actions["over"].trigger()
+            # The new toolbar button must invoke the existing step-over action.
+            QTest.mouseClick(window.toolbar.widgetForAction(window.actions["over"]),
+                             Qt.MouseButton.LeftButton)
             wait()
             self.assertEqual(window.snapshot["registers"]["rip"], 0x1005)
             # Optional visual artifact for local review only.

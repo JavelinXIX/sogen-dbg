@@ -60,6 +60,9 @@ has no authentication; never expose it on a public or shared network.
 
 Screenshot from the automated Qt test with a simulated GDB target. A gray dot marks an available breakpoint location; a red dot marks an active execution breakpoint.
 
+- Compact icon toolbar grouped by session, execution, stepping, breakpoints and navigation; hover for command names and shortcuts
+- CPU, Log and Breakpoints tabs with icons, accessible from the View menu as well
+- Options → Show toolbar labels switches icons to icons with text
 - Disassembly, register state, hexdump and stack in one resizable workspace
 - Clickable breakpoint gutter on every disassembly row: gray dot to set, red dot to remove; synchronized with F2 and the breakpoint list
 - Red execution breakpoint addresses and highlighted current instruction
